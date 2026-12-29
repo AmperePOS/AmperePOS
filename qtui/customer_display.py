@@ -2,7 +2,7 @@
 from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QMainWindow, QPushButton,
+    QFrame, QHBoxLayout, QLabel, QMainWindow,
     QTextEdit, QVBoxLayout, QWidget,
 )
 from rtvpos.pricing import Cart, fmt
@@ -36,9 +36,6 @@ class CustomerDisplayWindow(QMainWindow):
         self.cust_lbl.setObjectName("muted")
         self.cust_lbl.setStyleSheet("font-size:13px;")
         hl.addWidget(self.cust_lbl)
-        self.fs_btn = QPushButton("Pełny ekran (F11)")
-        self.fs_btn.clicked.connect(self.toggle_fullscreen)
-        hl.addWidget(self.fs_btn)
         lay.addWidget(hdr)
 
         self.items_view = QTextEdit()
@@ -65,17 +62,14 @@ class CustomerDisplayWindow(QMainWindow):
     def toggle_fullscreen(self):
         if self.isFullScreen():
             self.showNormal()
-            self.fs_btn.setText("Pełny ekran (F11)")
         else:
             self.showFullScreen()
-            self.fs_btn.setText("Okno (Esc)")
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_F11:
             self.toggle_fullscreen()
         elif event.key() == Qt.Key_Escape and self.isFullScreen():
             self.showNormal()
-            self.fs_btn.setText("Pełny ekran (F11)")
         else:
             super().keyPressEvent(event)
 

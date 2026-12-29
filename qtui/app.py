@@ -10,8 +10,8 @@ import webbrowser
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QKeySequence, QPixmap, QShortcut
+from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog,
     QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog,
@@ -76,8 +76,36 @@ def _row_id(tbl: QTableWidget) -> int | None:
         return None
 
 
+def _parse_sort_number(text: str) -> float | None:
+    s = str(text).strip()
+    if not s:
+        return None
+    if s.startswith("#"):
+        s = s[1:].strip()
+    if s.endswith("zł"):
+        s = s[:-2].strip()
+    elif s.endswith("pkt"):
+        s = s[:-3].strip()
+    elif s.endswith("%"):
+        s = s[:-1].strip()
+    s = s.replace("\u00a0", "").replace(" ", "").replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+class _SortableItem(QTableWidgetItem):
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        a = _parse_sort_number(self.text())
+        b = _parse_sort_number(other.text())
+        if a is not None and b is not None:
+            return a < b
+        return self.text().lower() < other.text().lower()
+
+
 def _item(text: str, align_right: bool = False, user_id=None, color: str | None = None, bg: str | None = None) -> QTableWidgetItem:
-    it = QTableWidgetItem(str(text))
+    it = _SortableItem(str(text))
     if align_right:
         it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
     if user_id is not None:
@@ -271,10 +299,11 @@ class AmperePOSApp(QMainWindow):
             pass
 
     def _apply_theme(self, mode: str):
+        self._active_theme = (mode or "dark").lower()
         app = QApplication.instance()
         if app:
-            app.setPalette(build_palette(mode))
-            app.setStyleSheet(get_stylesheet(mode))
+            app.setPalette(build_palette(self._active_theme))
+            app.setStyleSheet(get_stylesheet(self._active_theme))
 
     # ---------- Skróty klawiszowe
     def _bind_shortcuts(self):
@@ -355,6 +384,38 @@ class AmperePOSApp(QMainWindow):
         if ev.get("type") == "pay":
             self.show_page("sale")
             self.open_pay()
+            return
+        if ev.get("type") == "undo":
+            val = str(ev.get("value", "")).strip()
+            if not val:
+                return
+            try:
+                q = max(1, int(ev.get("qty", 1) or 1))
+            except ValueError:
+                q = 1
+            p = self.db.find_product(val)
+            if not p:
+                rows = self.db.search_products(val)
+                p = rows[0] if len(rows) == 1 else None
+            if not p:
+                return
+            if ev.get("restock_mode"):
+                self.db.adjust_stock(p["id"], -q)
+                self.db.log_audit("DOSTAWA_COFN", f"-{q} szt. -> {p['name']} (cofnięcie skanu)", actor=self.role)
+                self.load_products()
+                self._refresh_home()
+                self._msg(f"Skaner (cofnięto dostawę): -{q} szt. {p['name']}")
+                return
+            for l in list(self.cart.lines):
+                if l.product_id == p["id"]:
+                    if l.qty > q:
+                        l.qty -= q
+                    else:
+                        self.cart.lines.remove(l)
+                    self._sync_pending_order_stock("Cofnięcie skanu")
+                    self._redraw_cart()
+                    self._msg(f"Skaner (cofnięto): -{q} szt. {p['name']}")
+                    break
             return
         val = str(ev.get("value", "")).strip()
         if not val or ev.get("check_only"):
@@ -788,13 +849,17 @@ class AmperePOSApp(QMainWindow):
             ("sales", "HISTORIA / RAPORTY\nParagony, faktury, korekty", "tile"),
             ("audit", "AUDYT\nDziennik zdarzeń i operacji", "tile"),
             ("settings", "USTAWIENIA\nMotyw, pracownicy, skaner, backup", "tile"),
+            ("cust_display", "EKRAN KLIENTA (Ctrl+K)\nKoszyk na żywo, pełny ekran F11", "tile"),
         ]
         for idx, (key, text, obj) in enumerate(back_tiles):
             r, c = divmod(idx, 3)
             b = QPushButton(text)
             b.setObjectName(obj)
             b.setMinimumHeight(112)
-            b.clicked.connect(lambda _=False, k=key: self.show_page(k))
+            if key == "cust_display":
+                b.clicked.connect(self.open_customer_display)
+            else:
+                b.clicked.connect(lambda _=False, k=key: self.show_page(k))
             back_grid.addWidget(b, r, c)
         body.addLayout(back_grid)
         body.addStretch(1)
@@ -860,6 +925,7 @@ class AmperePOSApp(QMainWindow):
         bar.addStretch()
         disp_b = QPushButton("Ekran klienta (Ctrl+K)")
         disp_b.setObjectName("primary")
+        disp_b.setToolTip("Ekran klienta: pełny ekran F11 lub dwuklik, wyjście Esc")
         disp_b.clicked.connect(self.open_customer_display)
         park_b = QPushButton("Wstrzymaj (Ctrl+H)")
         park_b.clicked.connect(self.park_cart)
@@ -871,7 +937,7 @@ class AmperePOSApp(QMainWindow):
         _setup_table(self.cart_tbl, ["Lp", "Produkt", "Cena", "Il.", "Rabat", "Razem"], stretch_col=1, sortable=False)
         left.addWidget(self.cart_tbl, 1)
 
-        hints = QLabel("F2 Klient • F3 Rabat poz. • F4 Rabat całość • F5 Płać • F6/Ctrl+F Szukaj • F7 Punkty • F8 Kupon • +/- Ilość • Ctrl+E Ręcznie • Del Usuń • Ctrl+H Wstrzymaj • Ctrl+N Wyczyść")
+        hints = QLabel("F2 Klient • F3 Rabat poz. • F4 Rabat całość • F5 Płać • F6/Ctrl+F Szukaj • F7 Punkty • F8 Kupon • +/- Ilość • Ctrl+E Ręcznie • Del Usuń • Ctrl+H Wstrzymaj • Ctrl+N Wyczyść • Ctrl+K Ekran klienta (F11 pełny ekran / Esc okno)")
         hints.setObjectName("muted")
         hints.setStyleSheet("font-size:11px;")
         hints.setWordWrap(True)
@@ -1673,8 +1739,11 @@ class AmperePOSApp(QMainWindow):
         self.o_flt = QComboBox()
         self.o_flt.addItems(["Wszystkie", "oczekuje", "zamówione", "oczekuje na odbiór", "zakończone/rozliczone", "anulowane"])
         self.o_flt.currentTextChanged.connect(self.load_orders)
+        self.o_hide_done = QCheckBox("Ukryj zakończone")
+        self.o_hide_done.stateChanged.connect(self.load_orders)
         top.addWidget(self.o_search, 1)
         top.addWidget(self.o_flt)
+        top.addWidget(self.o_hide_done)
         add_b = QPushButton("Nowe zamówienie")
         add_b.setObjectName("success")
         add_b.clicked.connect(lambda: self._open_win_modal(OrderDialog(self.module_wins["orders"], self.db), on_accept=lambda: (self.load_orders(), self._refresh_home())))
@@ -1712,6 +1781,8 @@ class AmperePOSApp(QMainWindow):
 
         self.o_tbl = QTableWidget()
         _setup_table(self.o_tbl, ["#", "Data", "Produkt", "Il.", "Klient", "Telefon", "Status", "Uwagi"], stretch_col=2)
+        self.o_tbl.setColumnWidth(1, 145)
+        self.o_tbl.setColumnWidth(6, 175)
         self.o_tbl.itemSelectionChanged.connect(self._show_order_items)
         self.o_tbl.doubleClicked.connect(self._edit_order)
         lay.addWidget(self.o_tbl, 2)
@@ -1729,8 +1800,12 @@ class AmperePOSApp(QMainWindow):
         self.o_tbl.setRowCount(0)
         flt = self.o_flt.currentText()
         q = self.o_search.text().strip().lower()
-        theme_mode = self.db.get_setting("theme", "dark")
+        theme_mode = getattr(self, "_active_theme", self.db.get_setting("theme", "dark"))
+        fg = "#0f172a" if theme_mode == "light" else "#f8fafc"
+        hide_done = hasattr(self, "o_hide_done") and self.o_hide_done.isChecked() and flt == "Wszystkie"
         for r in self.db.orders_list("" if flt == "Wszystkie" else flt):
+            if hide_done and r["status"] in ("zakończone/rozliczone", "odebrane", "anulowane"):
+                continue
             if q and q not in r["product_name"].lower() and q not in (r["customer_name"] or "").lower() and q not in (r["phone"] or "").lower():
                 continue
             row = self.o_tbl.rowCount()
@@ -1742,7 +1817,7 @@ class AmperePOSApp(QMainWindow):
                 (r["customer_name"], False, None), (r["phone"], False, None),
                 (r["status"], False, None), (r["note"], False, None),
             ]):
-                self.o_tbl.setItem(row, ci, _item(txt, ar, uid, bg=bg))
+                self.o_tbl.setItem(row, ci, _item(txt, ar, uid, color=(fg if bg else None), bg=bg))
         self.o_tbl.setSortingEnabled(True)
 
     def _show_order_items(self):
@@ -2503,8 +2578,11 @@ class AmperePOSApp(QMainWindow):
         b_res = QPushButton("Przywróć z pliku…")
         b_res.setObjectName("success")
         b_res.clicked.connect(self._restore_db)
+        b_dir = QPushButton("Otwórz folder danych")
+        b_dir.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(user_data_dir()))))
         br1.addWidget(b1)
         br1.addWidget(b_res)
+        br1.addWidget(b_dir)
         br1.addStretch()
         bk.addLayout(br1)
         br2 = QHBoxLayout()

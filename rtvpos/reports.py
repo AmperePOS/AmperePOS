@@ -249,7 +249,7 @@ def build_report_html(db: DB, kind: str) -> str:
     <tbody>{method_rows}</tbody>
   </table>
   {f'<div class="meta" style="margin-top:-6px;margin-bottom:8px">W tym transakcji mieszanych: {mixed_count} (kwoty rozbite i doliczone do gotówki / karty / BLIK).</div>' if mixed_count else ''}
-  <h2>Top 10 produktów (po korektach)</h2>
+  <h2>Zestawienie sprzedaży produktów (po korektach)</h2>
   <table>
     <thead><tr><th>#</th><th>Produkt</th><th class="r">Ilość</th><th class="r">Wartość brutto</th></tr></thead>
     <tbody>{top_rows}</tbody>

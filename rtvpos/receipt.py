@@ -146,7 +146,6 @@ def build_receipt_text(db: DB, sale_id: int, width: int = 40) -> str:
 
     out.append(sep)
     out.append("Dziękujemy za zakupy!".center(width))
-    out.append("Prosimy zachować paragon do reklamacji.".center(width))
     out.append("")
     out.append(doc_no.center(width))
     return "\n".join(out)

@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "AmperePOS"
-APP_VERSION = "0.1.0-beta.2"
+APP_VERSION = "0.1.0-beta.3"
 
 
 def app_install_dir() -> Path:

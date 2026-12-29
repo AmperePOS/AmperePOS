@@ -52,6 +52,12 @@ System kasowy POS (PySide6 / Qt 6 + SQLite) dla sklepów RTV.
    ```
    Gotowy instalator pojawi się w `installer\Output\AmperePOS-Setup-v0.1.0-beta.1.exe`.
 
+## Domyślne konta (przy świeżej bazie)
+- **Menadżer:** login `ADMIN`, hasło (PIN) `1234`
+- **Sprzedawca:** login `KASA1`, hasło (PIN) `0000`
+
+Po pierwszym uruchomieniu zmień domyślne PIN-y w **Ustawienia → Pracownicy i role**.
+
 ## Dane użytkownika
 Baza SQLite (`amperepos.db`), kopie zapasowe (`backups/`), cache wydruków (`print_cache/`) oraz certyfikaty skanera (`certs/`) są przechowywane w trwałym katalogu użytkownika (`%APPDATA%\AmperePOS\` na Windowsie, `~/.local/share/AmperePOS/` na Linuksie), dzięki czemu aktualizacje programu ich nie nadpisują. Jeśli w folderze programu znajduje się starszy plik bazy danych lub certyfikatu, aplikacja automatycznie przenosi kopię przy starcie.
 
@@ -59,7 +65,12 @@ Baza SQLite (`amperepos.db`), kopie zapasowe (`backups/`), cache wydruków (`pri
 Przy pierwszym uruchomieniu aplikacja sama generuje lokalne CA oraz certyfikat serwera HTTPS z SAN dla bieżącego adresu IP, `localhost` i nazwy hosta. Klucze prywatne pozostają wyłącznie lokalnie w katalogu `certs/`.
 
 Aby uruchomić skaner na telefonie bez ostrzeżeń przeglądarki (i jako aplikację PWA):
-1. Otwórz **Ustawienia → Mobilny skaner i terminal (HTTPS / PWA)**.
-2. Pobierz publiczny certyfikat CA z adresu wyświetlanego w ustawieniach (`/ca.crt`) lub zapisz go przyciskiem **Zapisz certyfikat CA…** i zainstaluj jako zaufany certyfikat w systemie telefonu.
-3. Zeskanuj kod QR z ustawień, aby otworzyć i sparować skaner.
-4. Jeśli zmieni się adres IP w sieci lokalnej, kliknij **Odśwież certyfikat / IP**.
+1. Otwórz **Ustawienia → Mobilny skaner i terminal (HTTPS / PWA)** w AmperePOS.
+2. Pobierz publiczny plik `amperepos-ca.crt` (bez klucza prywatnego):
+   - przyciskiem **Zapisz certyfikat CA…** na komputerze i prześlij go na telefon, albo
+   - otwierając w przeglądarce telefonu `https://<IP>:8765/ca.crt` (jednorazowo akceptując ostrzeżenie o połączeniu).
+3. Zainstaluj go jako **Certyfikat CA** w ustawieniach telefonu (system Android od wersji 11 nie pozwala instalować certyfikatów CA bezpośrednio z powiadomienia o pobraniu):
+   - **Android:** *Ustawienia → Bezpieczeństwo (i prywatność) → Więcej ustawień bezpieczeństwa → Szyfrowanie i dane uwierzytelniające → Zainstaluj certyfikat → Certyfikat urzędu certyfikacji (CA)* → wybierz pobrany plik `amperepos-ca.crt`.
+   - **iOS:** zainstaluj pobrany profil w *Ustawienia → Ogólne → VPN i zarządzanie urządzeniami*, a następnie włącz zaufanie w *Ustawienia → Ogólne → To urządzenie… → Ustawienia zaufania certyfikatów*.
+4. Zeskanuj kod QR z ustawień, aby otworzyć i sparować skaner.
+5. Jeśli zmieni się adres IP w sieci lokalnej, kliknij **Odśwież certyfikat / IP**.
