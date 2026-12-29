@@ -118,6 +118,7 @@ class AmperePOSApp(QMainWindow):
         self.customer = None
         self.parked = None
         self.active_promo = None
+        self._pending_order_settlements: list[dict] = []
         self.role = "sprzedawca"
         self.current_employee: dict | None = None
         self.is_locked = False
@@ -207,6 +208,7 @@ class AmperePOSApp(QMainWindow):
             event.ignore()
             return
         try:
+            self._revert_all_pending_order_settlements(reason="Zamknięcie aplikacji")
             self._save_layout_prefs()
             self.db.auto_backup(keep=7)
         except Exception:
@@ -1066,6 +1068,80 @@ class AmperePOSApp(QMainWindow):
         idx = self.cart_tbl.currentRow()
         return self.cart.lines[idx] if 0 <= idx < len(self.cart.lines) else None
 
+    def _revert_settlement_list(self, settlements: list[dict], reason: str = "") -> int:
+        """Cofa tymczasowe przyjęcie na stan dla niezakończonych rozliczeń zamówień."""
+        reverted_units = 0
+        for s in settlements:
+            items = s.get("items") or {}
+            oid = s.get("order_id")
+            desc = []
+            for pid, qty in items.items():
+                q = int(qty or 0)
+                if q > 0:
+                    self.db.adjust_stock(pid, -q)
+                    reverted_units += q
+                    desc.append(f"-{q} szt. (ID {pid})")
+            if desc and oid is not None:
+                self.db.log_audit(
+                    "ROZLICZENIE_ZAM_COFN",
+                    f"Cofnięto przyjęcie zamówienia #{oid} ({reason or 'niezakończona sprzedaż'}): {', '.join(desc)}",
+                    actor=self.role,
+                )
+        return reverted_units
+
+    def _revert_pending_order_settlements(self, reason: str = ""):
+        if not self._pending_order_settlements:
+            return
+        to_revert = self._pending_order_settlements
+        self._pending_order_settlements = []
+        self._revert_settlement_list(to_revert, reason=reason)
+        self.load_products()
+        self.load_orders()
+        self._refresh_home()
+
+    def _revert_all_pending_order_settlements(self, reason: str = ""):
+        all_pending = list(self._pending_order_settlements)
+        self._pending_order_settlements = []
+        if self.parked and len(self.parked) >= 3 and self.parked[2]:
+            all_pending.extend(self.parked[2])
+            self.parked = (self.parked[0], self.parked[1], [])
+        if all_pending:
+            self._revert_settlement_list(all_pending, reason=reason)
+
+    def _sync_pending_order_stock(self, reason: str = "Zmiana koszyka"):
+        """Jeśli z koszyka usunięto lub zmniejszono ilość pozycji z rozliczanego zamówienia, zdejmuje nadmiar ze stanu."""
+        if not self._pending_order_settlements:
+            return
+        cart_qty: dict[int, int] = {}
+        for l in self.cart.lines:
+            cart_qty[l.product_id] = cart_qty.get(l.product_id, 0) + max(0, int(l.qty))
+
+        changed = False
+        new_pending: list[dict] = []
+        # Liczymy od końca, aby najpierw cofać najświeższe rozliczenia
+        for s in reversed(self._pending_order_settlements):
+            kept_items: dict[int, int] = {}
+            reverted_items: dict[int, int] = {}
+            for pid, q_reserved in (s.get("items") or {}).items():
+                avail = cart_qty.get(pid, 0)
+                keep = min(int(q_reserved), avail)
+                drop = int(q_reserved) - keep
+                cart_qty[pid] = max(0, avail - keep)
+                if keep > 0:
+                    kept_items[pid] = keep
+                if drop > 0:
+                    reverted_items[pid] = drop
+                    changed = True
+            if reverted_items:
+                self._revert_settlement_list([{"order_id": s.get("order_id"), "items": reverted_items}], reason=reason)
+            if kept_items:
+                new_pending.append({"order_id": s.get("order_id"), "prev_status": s.get("prev_status"), "items": kept_items})
+        self._pending_order_settlements = list(reversed(new_pending))
+        if changed:
+            self.load_products()
+            self.load_orders()
+            self._refresh_home()
+
     def _chg_qty(self, delta: int):
         l = self._sel_line()
         if not l:
@@ -1075,6 +1151,8 @@ class AmperePOSApp(QMainWindow):
             self._prompt_order(l.product_id, l.name, max(1, (l.qty + delta) - stock))
             return
         l.qty = max(1, l.qty + delta)
+        if delta < 0:
+            self._sync_pending_order_stock("Zmniejszenie ilości w koszyku")
         self._redraw_cart()
 
     def _set_qty(self):
@@ -1088,13 +1166,17 @@ class AmperePOSApp(QMainWindow):
         if n > stock:
             self._prompt_order(l.product_id, l.name, n - stock)
             return
+        old_qty = l.qty
         l.qty = n
+        if n < old_qty:
+            self._sync_pending_order_stock("Zmniejszenie ilości w koszyku")
         self._redraw_cart()
 
     def _remove_line(self):
         l = self._sel_line()
         if l:
             self.cart.lines.remove(l)
+            self._sync_pending_order_stock("Usunięcie pozycji z koszyka")
             self._redraw_cart()
 
     def _line_discount(self):
@@ -1180,19 +1262,25 @@ class AmperePOSApp(QMainWindow):
         if not self.cart.lines and not self.parked:
             return
         if self.parked is None:
-            self.parked = (self.cart, self.customer)
-            self.cart, self.customer = Cart(), None
+            self.parked = (self.cart, self.customer, self._pending_order_settlements)
+            self.cart, self.customer, self._pending_order_settlements = Cart(), None, []
             self._msg("Wstrzymano koszyk (Ctrl+H przywraca)")
         elif not self.cart.lines:
-            self.cart, self.customer = self.parked
+            self.cart, self.customer = self.parked[0], self.parked[1]
+            self._pending_order_settlements = list(self.parked[2]) if len(self.parked) >= 3 else []
             self.parked = None
             self._msg("Przywrócono wstrzymany koszyk")
         else:
-            self.parked, (self.cart, self.customer) = (self.cart, self.customer), self.parked
+            prev_parked = self.parked
+            self.parked = (self.cart, self.customer, self._pending_order_settlements)
+            self.cart, self.customer = prev_parked[0], prev_parked[1]
+            self._pending_order_settlements = list(prev_parked[2]) if len(prev_parked) >= 3 else []
             self._msg("Zamieniono koszyki")
         self._redraw_cart()
 
-    def _clear_cart(self):
+    def _clear_cart(self, revert_orders: bool = True):
+        if revert_orders and self._pending_order_settlements:
+            self._revert_pending_order_settlements(reason="Wyczyszczono koszyk")
         self.cart, self.customer, self.active_promo = Cart(), None, None
         self._redraw_cart()
 
@@ -1272,6 +1360,24 @@ class AmperePOSApp(QMainWindow):
 
         cashier_nm = self.current_employee["name"] if self.current_employee else self.role
         sid = self.db.finalize_sale(self.cart, cust_id, method, paid, serials_map=serials_map, cashier_name=cashier_nm)
+        # Zatwierdzenie statusów zamówień dopiero po pomyślnej sprzedaży
+        if self._pending_order_settlements:
+            settled_ids = []
+            for s in self._pending_order_settlements:
+                oid = s.get("order_id")
+                if oid is not None:
+                    self.db.update_order_status(oid, "zakończone/rozliczone")
+                    settled_ids.append(f"#{oid}")
+            if settled_ids:
+                self.db.log_audit(
+                    "ROZLICZENIE_ZAM",
+                    f"Zakończono rozliczenie zamówień ({', '.join(settled_ids)}) na dokument sprzedaży ID {sid}",
+                    actor=self.role,
+                )
+            self._pending_order_settlements = []
+            self.load_orders()
+            self.load_products()
+            self.load_audit()
         if self.active_promo:
             self.db.use_promo(self.active_promo)
             self.active_promo = None
@@ -1284,7 +1390,7 @@ class AmperePOSApp(QMainWindow):
         ]
         doc = srow["doc_number"] if srow and "doc_number" in srow.keys() and srow["doc_number"] else f"PAR #{sid:04d}"
         info = {"sale_id": sid, "doc": doc, "method": method, "total": total, "paid": paid, "change": change, "savings": savings, "lines": lines_cnt, "qty": qty_cnt, "earned": earned, "used": used, "serials": serials}
-        self._clear_cart()
+        self._clear_cart(revert_orders=False)
         if self.cust_display and self.cust_display.isVisible():
             self.cust_display.update_cart(self.cart, None, thank_you=info)
         self._refresh_home()
@@ -1725,11 +1831,19 @@ class AmperePOSApp(QMainWindow):
                 self._clear_cart()
 
         added_desc = []
+        added_map: dict[int, int] = {}
         for prow, qty in db_items:
             self.db.adjust_stock(prow["id"], qty)
             fresh = self.db.c.execute("SELECT * FROM products WHERE id=?", (prow["id"],)).fetchone()
             self.cart.add(fresh["id"], fresh["name"], fresh["price"], fresh["vat"], qty=qty)
+            added_map[fresh["id"]] = added_map.get(fresh["id"], 0) + qty
             added_desc.append(f"{qty}x {fresh['name']}")
+
+        self._pending_order_settlements.append({
+            "order_id": oid,
+            "prev_status": order["status"],
+            "items": added_map,
+        })
 
         if order["customer_id"]:
             cu = self.db.c.execute("SELECT * FROM customers WHERE id=?", (order["customer_id"],)).fetchone()
@@ -1737,10 +1851,10 @@ class AmperePOSApp(QMainWindow):
                 self.customer = cu
                 self.cart.points_used = 0
 
-        self.db.update_order_status(oid, "zakończone/rozliczone")
+        # Status zamówienia zmieniamy na „zakończone/rozliczone” dopiero po opłaceniu paragonu
         self.db.log_audit(
-            "ROZLICZENIE_ZAM",
-            f"Zamówienie #{oid} -> stan magazynowy i koszyk: {', '.join(added_desc)}",
+            "ROZLICZENIE_ZAM_START",
+            f"Zamówienie #{oid} -> tymczasowo przyjęte na stan i do koszyka: {', '.join(added_desc)}",
             actor=self.role,
         )
         self.load_orders()
@@ -1750,7 +1864,10 @@ class AmperePOSApp(QMainWindow):
         self._refresh_home()
         self.show_page("sale")
 
-        msg = f"Rozliczono zamówienie #{oid}: przyjęto na stan i dodano na paragon ({len(db_items)} poz.)."
+        msg = (
+            f"Zamówienie #{oid}: przyjęto tymczasowo na stan i dodano na paragon ({len(db_items)} poz.). "
+            "Jeśli sprzedaż nie zostanie zakończona, ilości zostaną automatycznie zdjęte ze stanu."
+        )
         if skipped_manual:
             msg += f"\nPominięto pozycje ręczne (brak w bazie): {', '.join(skipped_manual)}"
         self._msg(msg.replace("\n", " | "))
