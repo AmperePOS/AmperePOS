@@ -1,0 +1,27 @@
+# Bazy danych i kopie zapasowe
+*.db
+*.db-shm
+*.db-wal
+backups/
+*.bak_*
+
+# Artefakty budowania i cache Pythona
+build/
+dist/
+*.exe
+__pycache__/
+*.pyc
+.pytest_cache/
+print_cache/
+installer/Output/
+
+# Prywatne klucze i lokalne certyfikaty
+*.pem
+*.key
+*.crt
+*.pfx
+
+# Lokalne ustawienia środowiska
+.env
+.venv/
+.vscode/
