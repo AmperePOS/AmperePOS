@@ -10,13 +10,13 @@ import webbrowser
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog,
     QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog,
     QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea,
-    QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from rtvpos.config import APP_VERSION, user_data_dir
@@ -29,10 +29,11 @@ from rtvpos.reports import PERIODS, save_report_dialog
 from rtvpos.terminal import TerminalState
 from .customer_display import CustomerDisplayWindow
 from .dialogs import (
-    ClaimDialog, CorrectionWizardDialog, CustomerFormDialog, CustomerPickerDialog,
-    DiscountDialog, EmployeeFormDialog, InvoiceWizardDialog, LoginDialog, OrderDialog, PayDialog,
-    PointsCalcDialog, ProductFormDialog, PromoFormDialog, ReceiptEmulatorDialog, ReturnDialog,
-    SalePreviewDialog, SaleSummaryDialog, SerialNumbersDialog, _seg_group,
+    CashOpDialog, ClaimDialog, CorrectionWizardDialog, CustomerFormDialog, CustomerPickerDialog,
+    DeliveryDialog, DiscountDialog, EmployeeFormDialog, FirstRunWizard, InvoiceWizardDialog, LoginDialog, OrderDialog,
+    ParkedCartsDialog, PayDialog, PointsCalcDialog, ProductFormDialog, PromoFormDialog,
+    ReceiptEmulatorDialog, ReturnDialog, SalePickerDialog, SalePreviewDialog, SaleSummaryDialog,
+    SerialNumbersDialog, ShiftDialog, _seg_group,
 )
 from .icons import apply_qt_window_id, install_linux_desktop_entry, module_icon
 from .theme import build_palette, get_stylesheet, order_status_bg
@@ -169,6 +170,9 @@ class AmperePOSApp(QMainWindow):
             self.db.set_setting("scanner_pin", f"{random.randint(100000, 999999)}")
         self._active_serial_dlg: SerialNumbersDialog | None = None
         self._active_claim_dlg: ClaimDialog | None = None
+        self._scan_ctx_stack: list[tuple[str, object, str]] = []
+        self._focused_search_ctx: tuple[str, QLineEdit, str] | None = None
+        self._search_ctx_map: dict[QLineEdit, tuple[str, str]] = {}
         self._keypad_srv, self.keypad_url = start_keypad_server(
             lambda ev: self._bridge.received.emit(ev),
             on_lookup=self._lookup_product_threadsafe,
@@ -323,7 +327,7 @@ class AmperePOSApp(QMainWindow):
         QShortcut(QKeySequence("F7"), sw, activated=self._use_points)
         QShortcut(QKeySequence("F8"), sw, activated=self._use_promo)
         QShortcut(QKeySequence("Ctrl+E"), sw, activated=self._set_qty)
-        QShortcut(QKeySequence("Ctrl+N"), sw, activated=self._clear_cart)
+        QShortcut(QKeySequence("Ctrl+N"), sw, activated=self._confirm_clear_cart)
         QShortcut(QKeySequence("Ctrl+K"), sw, activated=self.open_customer_display)
 
         def _if_not_search(fn):
@@ -367,18 +371,62 @@ class AmperePOSApp(QMainWindow):
         except Exception:
             return None
 
+    def _push_scan_ctx(self, kind: str, dlg, label: str):
+        self._scan_ctx_stack.append((kind, dlg, label))
+
+    def _pop_scan_ctx(self, dlg):
+        self._scan_ctx_stack = [item for item in self._scan_ctx_stack if item[1] is not dlg]
+
+    def _register_search_scan_ctx(self, ed: QLineEdit, kind: str, label: str):
+        self._search_ctx_map[ed] = (kind, label)
+        ed.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if obj in self._search_ctx_map:
+            if event.type() in (QEvent.FocusIn, QEvent.MouseButtonPress):
+                kind, label = self._search_ctx_map[obj]
+                self._focused_search_ctx = (kind, obj, label)
+            elif event.type() == QEvent.FocusOut:
+                if self._focused_search_ctx and self._focused_search_ctx[1] is obj:
+                    self._focused_search_ctx = None
+        return super().eventFilter(obj, event)
+
+    def _active_scan_ctx(self) -> tuple[str, object | None, str]:
+        if self._active_serial_dlg is not None:
+            return ("serial", self._active_serial_dlg, f"TRYB S/N: zeskanuj numer dla {self._active_serial_dlg.current_serial_target() or 'produktu'}")
+        if self._scan_ctx_stack:
+            return self._scan_ctx_stack[-1]
+        if self._focused_search_ctx is not None:
+            kind, ed, label = self._focused_search_ctx
+            if ed.isVisible():
+                return (kind, ed, label)
+        return ("pos", None, "")
+
     def _get_cart_state_threadsafe(self) -> dict:
         try:
-            dlg = self._active_serial_dlg
+            kind, dlg, label = self._active_scan_ctx()
             return {
                 "lines": len(self.cart.lines),
                 "qty": sum(l.qty for l in self.cart.lines),
                 "total": fmt(self.cart.total),
-                "serial_mode": dlg is not None,
-                "serial_target": dlg.current_serial_target() if dlg else "",
+                "serial_mode": kind == "serial",
+                "serial_target": self._active_serial_dlg.current_serial_target() if self._active_serial_dlg else "",
+                "scan_context": kind,
+                "scan_context_label": label,
+                "cam_timeout_sec": int(self._get_cam_timeout_threadsafe()),
             }
         except Exception:
-            return {"lines": 0, "qty": 0, "total": "0,00 zł", "serial_mode": False, "serial_target": ""}
+            return {"lines": 0, "qty": 0, "total": "0,00 zł", "serial_mode": False, "serial_target": "", "scan_context": "pos", "scan_context_label": "", "cam_timeout_sec": 30}
+
+    def _get_cam_timeout_threadsafe(self) -> int:
+        try:
+            tmp_db = DB(self.db.path) if self.db.path else self.db
+            val = tmp_db.get_setting("scanner_cam_timeout_sec", "30")
+            if self.db.path:
+                tmp_db.c.close()
+            return max(0, int(val or 30))
+        except Exception:
+            return 30
 
     def _handle_remote(self, ev: dict):
         if ev.get("type") == "pay":
@@ -388,6 +436,11 @@ class AmperePOSApp(QMainWindow):
         if ev.get("type") == "undo":
             val = str(ev.get("value", "")).strip()
             if not val:
+                return
+            kind, dlg, _ = self._active_scan_ctx()
+            if kind == "delivery" and dlg is not None and hasattr(dlg, "undo_last"):
+                _, msg = dlg.undo_last(val)
+                self._msg(f"Skaner (dostawa): {msg}")
                 return
             try:
                 q = max(1, int(ev.get("qty", 1) or 1))
@@ -423,6 +476,24 @@ class AmperePOSApp(QMainWindow):
         if ev.get("type") == "serial" and self._active_serial_dlg is not None:
             self._active_serial_dlg.receive_serial_scan(val)
             return
+        if ev.get("type") == "context_scan":
+            kind, dlg, _ = self._active_scan_ctx()
+            if kind == "serial" and dlg is not None:
+                dlg.receive_serial_scan(val)
+                return
+            if isinstance(dlg, QLineEdit):
+                dlg.setText(val)
+                dlg.setFocus()
+                self._msg(f"Skaner (szukaj): {val}")
+                return
+            if dlg is not None and hasattr(dlg, "receive_scan"):
+                try:
+                    q = max(1, int(ev.get("qty", 1) or 1))
+                except ValueError:
+                    q = 1
+                ok, msg = dlg.receive_scan(val, qty=q)
+                self._msg(f"Skaner ({kind}): {msg}")
+                return
         if ev.get("type") == "receipt" or val.upper().startswith(("PAR/", "FV/")):
             srow = self.db.c.execute("SELECT id FROM sales WHERE UPPER(doc_number)=?", (val.upper(),)).fetchone()
             if srow:
@@ -927,10 +998,17 @@ class AmperePOSApp(QMainWindow):
         disp_b.setObjectName("primary")
         disp_b.setToolTip("Ekran klienta: pełny ekran F11 lub dwuklik, wyjście Esc")
         disp_b.clicked.connect(self.open_customer_display)
-        park_b = QPushButton("Wstrzymaj (Ctrl+H)")
+        shift_b = QPushButton("Zmiana X/Z")
+        shift_b.clicked.connect(lambda: self._open_shift_dialog(self.module_wins["sale"]))
+        park_b = QPushButton("Odłóż (Ctrl+H)")
         park_b.clicked.connect(self.park_cart)
+        self.parked_btn = QPushButton("Odłożone (0)")
+        self.parked_btn.clicked.connect(self._open_parked_carts)
         bar.addWidget(disp_b)
+        bar.addWidget(shift_b)
         bar.addWidget(park_b)
+        bar.addWidget(self.parked_btn)
+        self._refresh_parked_btn()
         left.addLayout(bar)
 
         self.cart_tbl = QTableWidget(0, 6)
@@ -1015,7 +1093,7 @@ class AmperePOSApp(QMainWindow):
         rl.addWidget(pay_b)
 
         clr_b = QPushButton("Wyczyść koszyk (Ctrl+N)")
-        clr_b.clicked.connect(self._clear_cart)
+        clr_b.clicked.connect(self._confirm_clear_cart)
         rl.addWidget(clr_b)
         cols.addWidget(right, 2)
 
@@ -1080,10 +1158,23 @@ class AmperePOSApp(QMainWindow):
         """Otwiera okno jako WindowModal - blokuje tylko moduł nadrzędny, nie całą aplikację."""
         dlg.setWindowModality(Qt.WindowModal)
         self._open_dialogs.add(dlg)
+        ctx_map = (
+            (DeliveryDialog, "delivery", "TRYB DOSTAWY: skanuj produkty (+stan na magazyn)"),
+            (OrderDialog, "order", "TRYB ZAMÓWIENIA: skanuj produkty lub kartę klienta"),
+            (ClaimDialog, "claim", "TRYB REKLAMACJI: skanuj PAR/FV, pozycję z paragonu lub klienta"),
+            (ProductFormDialog, "product", "TRYB PRODUKTU: skanuj kod EAN, aby go uzupełnić"),
+            (CustomerPickerDialog, "customer_picker", "WYBÓR KLIENTA: skanuj kartę KL-/FR-"),
+            (SalePickerDialog, "sale_picker", "WYBÓR DOKUMENTU: skanuj kod PAR/FV"),
+        )
+        for cls, kind, lbl in ctx_map:
+            if isinstance(dlg, cls):
+                self._push_scan_ctx(kind, dlg, lbl)
+                break
         if on_accept:
             dlg.accepted.connect(on_accept)
 
         def _cleanup(_=0):
+            self._pop_scan_ctx(dlg)
             self._open_dialogs.discard(dlg)
             if on_finish:
                 on_finish()
@@ -1324,25 +1415,133 @@ class AmperePOSApp(QMainWindow):
 
         self._open_win_modal(dlg, on_accept=_ok, on_finish=lambda: self.search_ed.setFocus())
 
-    def park_cart(self):
-        if not self.cart.lines and not self.parked:
-            return
-        if self.parked is None:
-            self.parked = (self.cart, self.customer, self._pending_order_settlements)
-            self.cart, self.customer, self._pending_order_settlements = Cart(), None, []
-            self._msg("Wstrzymano koszyk (Ctrl+H przywraca)")
-        elif not self.cart.lines:
-            self.cart, self.customer = self.parked[0], self.parked[1]
-            self._pending_order_settlements = list(self.parked[2]) if len(self.parked) >= 3 else []
-            self.parked = None
-            self._msg("Przywrócono wstrzymany koszyk")
-        else:
-            prev_parked = self.parked
-            self.parked = (self.cart, self.customer, self._pending_order_settlements)
-            self.cart, self.customer = prev_parked[0], prev_parked[1]
-            self._pending_order_settlements = list(prev_parked[2]) if len(prev_parked) >= 3 else []
-            self._msg("Zamieniono koszyki")
+    def _refresh_parked_btn(self):
+        if hasattr(self, "parked_btn"):
+            n = self.db.parked_cart_count()
+            self.parked_btn.setText(f"Odłożone ({n})")
+
+    def _serialize_cart(self) -> str:
+        from rtvpos.pricing import CartLine
+        lines = []
+        for l in self.cart.lines:
+            lines.append({
+                "product_id": l.product_id,
+                "name": l.name,
+                "price": l.price,
+                "vat": l.vat,
+                "qty": l.qty,
+                "discount": {"kind": l.discount.kind, "value": l.discount.value} if l.discount else None,
+            })
+        data = {
+            "lines": lines,
+            "discount": {"kind": self.cart.discount.kind, "value": self.cart.discount.value} if self.cart.discount else None,
+            "points_used": self.cart.points_used,
+            "active_promo": self.active_promo,
+            "pending_order_settlements": self._pending_order_settlements,
+        }
+        return json.dumps(data, ensure_ascii=False)
+
+    def _restore_cart_payload(self, payload_json: str, customer_id: int | None):
+        data = json.loads(payload_json)
+        new_cart = Cart()
+        for ld in data.get("lines", []):
+            new_cart.add(ld["product_id"], ld["name"], ld["price"], ld["vat"], qty=int(ld.get("qty", 1)))
+            if ld.get("discount"):
+                new_cart.lines[-1].discount = Discount(ld["discount"]["kind"], ld["discount"]["value"])
+        if data.get("discount"):
+            new_cart.discount = Discount(data["discount"]["kind"], data["discount"]["value"])
+        new_cart.points_used = int(data.get("points_used", 0))
+        self.cart = new_cart
+        self.active_promo = data.get("active_promo")
+        self._pending_order_settlements = list(data.get("pending_order_settlements") or [])
+        self.customer = self.db.c.execute("SELECT * FROM customers WHERE id=?", (customer_id,)).fetchone() if customer_id else None
         self._redraw_cart()
+
+    def _open_parked_carts(self):
+        sw = self.module_wins["sale"]
+        dlg = ParkedCartsDialog(sw, self.db)
+
+        def _ok():
+            if dlg.restore_id is None:
+                return
+            if self.cart.lines:
+                ans = QMessageBox.question(
+                    sw,
+                    "Aktywny koszyk",
+                    "Masz aktywny koszyk. Czy odłożyć go do listy przed przywróceniem wybranego?",
+                    QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                )
+                if ans == QMessageBox.Cancel:
+                    return
+                if ans == QMessageBox.Yes:
+                    self._save_current_cart_parked("")
+                else:
+                    self._clear_cart()
+            row = self.db.parked_cart_pop(dlg.restore_id)
+            if row:
+                self._restore_cart_payload(row["payload_json"], row["customer_id"])
+                self._msg(f"Przywrócono odłożony koszyk #{row['id']}")
+            self._refresh_parked_btn()
+
+        self._open_win_modal(dlg, on_accept=_ok, on_finish=self._refresh_parked_btn)
+
+    def _save_current_cart_parked(self, label: str = ""):
+        actor = self.current_employee["name"] if self.current_employee else self.role
+        cid = self.customer["id"] if self.customer else None
+        payload = self._serialize_cart()
+        pid = self.db.park_cart_save(
+            label=label,
+            payload_json=payload,
+            customer_id=cid,
+            total=self.cart.total,
+            items_count=sum(l.qty for l in self.cart.lines),
+            created_by=actor,
+        )
+        # Nie cofamy stanów z pending_order_settlements, bo podróżują z odłożonym koszykiem
+        self._pending_order_settlements = []
+        self.cart, self.customer, self.active_promo = Cart(), None, None
+        self._redraw_cart()
+        self._refresh_parked_btn()
+        self._msg(f"Odłożono koszyk #{pid}" + (f" ({label})" if label else ""))
+
+    def park_cart(self):
+        if not self.cart.lines:
+            self._open_parked_carts()
+            return
+        sw = self.module_wins["sale"]
+        default_lbl = self.customer["name"] if self.customer else f"Koszyk ({len(self.cart.lines)} poz.)"
+        lbl, ok = QInputDialog.getText(sw, "Odłóż koszyk", "Nazwa / etykieta (opcjonalnie):", text=default_lbl)
+        if not ok:
+            return
+        self._save_current_cart_parked(lbl.strip())
+
+    def _open_shift_dialog(self, parent=None):
+        actor = self.current_employee["name"] if self.current_employee else self.role
+        dlg = ShiftDialog(parent or self, self.db, actor=actor, role=self.role, require_manager_cb=self._require_manager)
+        self._open_win_modal(dlg, on_finish=lambda: (self.load_orders(), self._refresh_home()))
+
+    def _order_deposit_kp(self):
+        ow = self.module_wins["orders"]
+        oid = _row_id(self.o_tbl)
+        if not oid:
+            QMessageBox.information(ow, "Zaliczka (KP)", "Wybierz zamówienie z listy.")
+            return
+        actor = self.current_employee["name"] if self.current_employee else self.role
+        dlg = CashOpDialog(ow, self.db, kind="KP", actor=actor, role=self.role, order_id=oid)
+        self._open_win_modal(dlg, on_accept=lambda: (self.load_orders(), self.load_audit(), self._msg(f"Zapisano zaliczkę KP do zamówienia #{oid}.")))
+
+    def _confirm_clear_cart(self):
+        if not self.cart.lines and not self.customer:
+            return
+        sw = self.module_wins["sale"]
+        if QMessageBox.question(
+            sw,
+            "Wyczyścić koszyk?",
+            "Czy na pewno chcesz usunąć wszystkie pozycje z bieżącego koszyka?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        ) == QMessageBox.Yes:
+            self._clear_cart()
 
     def _clear_cart(self, revert_orders: bool = True):
         if revert_orders and self._pending_order_settlements:
@@ -1481,6 +1680,7 @@ class AmperePOSApp(QMainWindow):
         self.p_search = QLineEdit()
         self.p_search.setPlaceholderText("Szukaj produktu...")
         self.p_search.textChanged.connect(self.load_products)
+        self._register_search_scan_ctx(self.p_search, "search", "SZUKAJ PRODUKTU: skanuj EAN / SKU")
         top.addWidget(self.p_search, 1)
         self.p_sn_only = QCheckBox("Tylko z S/N")
         self.p_sn_only.stateChanged.connect(self.load_products)
@@ -1488,6 +1688,7 @@ class AmperePOSApp(QMainWindow):
         for txt, fn, obj in [
             ("Dodaj", self._add_product, "success"),
             ("Edytuj", self._edit_product, "primary"),
+            ("Przyjęcie dostawy", self._open_delivery_mode, "accentBtn"),
             ("Duplikuj", self._duplicate_product, ""),
             ("Korekta stanu", self._adjust_stock, ""),
             ("Usuń", self._del_product, "danger"),
@@ -1567,6 +1768,18 @@ class AmperePOSApp(QMainWindow):
         dlg = ProductFormDialog(self.module_wins["products"], self.db)
         self._open_win_modal(dlg, on_accept=self.load_products)
 
+    def _open_delivery_mode(self):
+        pw = self.module_wins["products"]
+        if not self._require_manager(pw):
+            return
+        dlg = DeliveryDialog(
+            pw,
+            self.db,
+            actor=self.role,
+            on_stock_change=lambda: (self.load_products(), self._refresh_home()),
+        )
+        self._open_win_modal(dlg, on_finish=lambda: (self.load_products(), self.load_audit(), self._refresh_home()))
+
     def _edit_product(self):
         if not self._require_manager(self.module_wins["products"]):
             return
@@ -1627,6 +1840,7 @@ class AmperePOSApp(QMainWindow):
         self.c_search = QLineEdit()
         self.c_search.setPlaceholderText("Szukaj klienta / firmy...")
         self.c_search.textChanged.connect(self.load_customers)
+        self._register_search_scan_ctx(self.c_search, "search", "SZUKAJ KLIENTA: skanuj kartę KL-/FR-")
         top.addWidget(self.c_search, 1)
         seg_row, _, _, self._get_c_flt = _seg_group(["Wszyscy", "Prywatni", "Firmy"], "Wszyscy", lambda _: self.load_customers())
         top.addLayout(seg_row)
@@ -1736,6 +1950,7 @@ class AmperePOSApp(QMainWindow):
         self.o_search = QLineEdit()
         self.o_search.setPlaceholderText("Szukaj zamówienia...")
         self.o_search.textChanged.connect(self.load_orders)
+        self._register_search_scan_ctx(self.o_search, "search", "SZUKAJ ZAMÓWIENIA: skanuj produkt / klienta")
         self.o_flt = QComboBox()
         self.o_flt.addItems(["Wszystkie", "oczekuje", "zamówione", "oczekuje na odbiór", "zakończone/rozliczone", "anulowane"])
         self.o_flt.currentTextChanged.connect(self.load_orders)
@@ -1753,8 +1968,11 @@ class AmperePOSApp(QMainWindow):
         settle_b = QPushButton("Rozlicz (→ Stan + Kasa)")
         settle_b.setObjectName("accentBtn")
         settle_b.clicked.connect(self._settle_order)
+        dep_b = QPushButton("Zaliczka (KP)")
+        dep_b.clicked.connect(self._order_deposit_kp)
         top.addWidget(add_b)
         top.addWidget(ed_b)
+        top.addWidget(dep_b)
         top.addWidget(settle_b)
         lay.addLayout(top)
 
@@ -1780,9 +1998,10 @@ class AmperePOSApp(QMainWindow):
         lay.addLayout(sbar)
 
         self.o_tbl = QTableWidget()
-        _setup_table(self.o_tbl, ["#", "Data", "Produkt", "Il.", "Klient", "Telefon", "Status", "Uwagi"], stretch_col=2)
+        _setup_table(self.o_tbl, ["#", "Data", "Produkt", "Il.", "Klient", "Telefon", "Zaliczka", "Status", "Uwagi"], stretch_col=2)
         self.o_tbl.setColumnWidth(1, 145)
-        self.o_tbl.setColumnWidth(6, 175)
+        self.o_tbl.setColumnWidth(6, 95)
+        self.o_tbl.setColumnWidth(7, 175)
         self.o_tbl.itemSelectionChanged.connect(self._show_order_items)
         self.o_tbl.doubleClicked.connect(self._edit_order)
         lay.addWidget(self.o_tbl, 2)
@@ -1811,10 +2030,12 @@ class AmperePOSApp(QMainWindow):
             row = self.o_tbl.rowCount()
             self.o_tbl.insertRow(row)
             bg = order_status_bg(r["status"], theme_mode)
+            dep = self.db.order_deposit_total(int(r["id"]))
             for ci, (txt, ar, uid) in enumerate([
                 (r["id"], True, r["id"]), (r["ts"].replace("T", " "), False, None),
                 (r["product_name"], False, None), (r["qty"], True, None),
                 (r["customer_name"], False, None), (r["phone"], False, None),
+                (fmt(dep) if dep > 0 else "-", True, None),
                 (r["status"], False, None), (r["note"], False, None),
             ]):
                 self.o_tbl.setItem(row, ci, _item(txt, ar, uid, color=(fg if bg else None), bg=bg))
@@ -1956,6 +2177,7 @@ class AmperePOSApp(QMainWindow):
         self.cl_search = QLineEdit()
         self.cl_search.setPlaceholderText("Szukaj po nr PAR/FV, produkcie, kliencie, telefonie lub powodzie...")
         self.cl_search.textChanged.connect(self.load_claims)
+        self._register_search_scan_ctx(self.cl_search, "search", "SZUKAJ REKLAMACJI: skanuj PAR/FV lub S/N")
         self.cl_st_flt = QComboBox()
         self.cl_st_flt.addItems(["Wszystkie", "przyjęta", "w serwisie", "gotowa do odbioru", "zakończona", "odrzucona"])
         self.cl_st_flt.currentTextChanged.connect(self.load_claims)
@@ -1968,10 +2190,16 @@ class AmperePOSApp(QMainWindow):
         pr_b = QPushButton("Drukuj protokół…")
         pr_b.setObjectName("primary")
         pr_b.clicked.connect(self._print_claim_protocol)
+        view_b = QPushButton("Podgląd dok.")
+        view_b.clicked.connect(self._preview_claim_sale)
+        note_b = QPushButton("Notatka")
+        note_b.clicked.connect(self._edit_claim_note)
         top.addWidget(self.cl_search, 1)
         top.addWidget(self.cl_st_flt)
         top.addWidget(self.cl_res_flt)
         top.addWidget(new_b)
+        top.addWidget(note_b)
+        top.addWidget(view_b)
         top.addWidget(pr_b)
         lay.addLayout(top)
 
@@ -1992,6 +2220,9 @@ class AmperePOSApp(QMainWindow):
 
         self.cl_tbl = QTableWidget()
         _setup_table(self.cl_tbl, ["#", "Data", "Dok. oryginalny", "Produkt", "Il.", "Rozwiązanie", "Uszk.", "Magazyn", "Kwota", "Klient", "Telefon", "Status", "Powód"], stretch_col=3)
+        self.cl_tbl.doubleClicked.connect(self._edit_claim_note)
+        self.cl_tbl.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.cl_tbl.customContextMenuRequested.connect(self._claim_ctx_menu)
         lay.addWidget(self.cl_tbl, 1)
 
     def load_claims(self):
@@ -2033,6 +2264,60 @@ class AmperePOSApp(QMainWindow):
         cid = _row_id(self.cl_tbl)
         if cid:
             save_claim_protocol_dialog(self.db, cid, parent=self.module_wins["claims"])
+
+    def _edit_claim_note(self):
+        cw = self.module_wins["claims"]
+        cid = _row_id(self.cl_tbl)
+        if not cid:
+            return
+        row = self.db.c.execute("SELECT product_name, note, status FROM claims WHERE id=?", (cid,)).fetchone()
+        if not row:
+            return
+        txt, ok = QInputDialog.getMultiLineText(
+            cw,
+            f"Notatka / decyzja serwisu - Reklamacja #{cid}",
+            f"Produkt: {row['product_name']} (status: {row['status']})\nNotatka / numer zgłoszenia / decyzja:",
+            row["note"] or "",
+        )
+        if not ok:
+            return
+        self.db.c.execute("UPDATE claims SET note=? WHERE id=?", (txt.strip(), cid))
+        self.db.log_audit("REKLAMACJA_NOTATKA", f"#{cid}: {txt.strip()[:80]}", actor=self.role)
+        self.db.c.commit()
+        self.load_claims()
+        self.load_audit()
+        self._msg(f"Zapisano notatkę do reklamacji #{cid}")
+
+    def _preview_claim_sale(self):
+        cw = self.module_wins["claims"]
+        cid = _row_id(self.cl_tbl)
+        if not cid:
+            return
+        row = self.db.c.execute("SELECT sale_id FROM claims WHERE id=?", (cid,)).fetchone()
+        if not row or not row["sale_id"]:
+            QMessageBox.information(cw, "Podgląd dokumentu", "Ta reklamacja nie ma powiązanego paragonu ani faktury.")
+            return
+        self._open_sale_preview(int(row["sale_id"]))
+
+    def _claim_ctx_menu(self, pos):
+        if not self.cl_tbl.itemAt(pos):
+            return
+        menu = QMenu(self.cl_tbl)
+        menu.addAction("Edytuj notatkę / decyzję", self._edit_claim_note)
+        menu.addAction("Podgląd dokumentu oryginalnego", self._preview_claim_sale)
+        menu.addAction("Drukuj protokół…", self._print_claim_protocol)
+        st_menu = menu.addMenu("Zmień status")
+        for lbl, st in [
+            ("Przyjęta", "przyjęta"),
+            ("W serwisie", "w serwisie"),
+            ("Gotowa do odbioru", "gotowa do odbioru"),
+            ("Zakończona", "zakończona"),
+            ("Odrzucona", "odrzucona"),
+        ]:
+            st_menu.addAction(lbl, lambda _=False, s=st: self._set_claim(s))
+        menu.addSeparator()
+        menu.addAction("Usuń reklamację", self._del_claim)
+        menu.exec(self.cl_tbl.viewport().mapToGlobal(pos))
 
     def _del_claim(self):
         if not self._require_manager(self.module_wins["claims"]):
@@ -2109,8 +2394,12 @@ class AmperePOSApp(QMainWindow):
         rep_b = QPushButton("Drukuj raport (PDF / HTML)…")
         rep_b.setObjectName("success")
         rep_b.clicked.connect(lambda: save_report_dialog(self.db, PERIODS.get(self.rep_cb.currentText(), "daily"), parent=self.module_wins["sales"]))
+        sh_b = QPushButton("Zmiana / Raporty X/Z")
+        sh_b.setObjectName("primary")
+        sh_b.clicked.connect(lambda: self._open_shift_dialog(self.module_wins["sales"]))
         rep.addWidget(self.rep_cb)
         rep.addWidget(rep_b)
+        rep.addWidget(sh_b)
         rep.addStretch()
         seg_row, _, _, self._get_s_type = _seg_group(["Wszystkie", "Detaliczne", "Na firmę"], "Wszystkie", lambda _: self.load_sales())
         rep.addLayout(seg_row)
@@ -2120,6 +2409,7 @@ class AmperePOSApp(QMainWindow):
         self.s_search = QLineEdit()
         self.s_search.setPlaceholderText("Nr PAR/FV, S/N, klient, tel., NIP, produkt, EAN...")
         self.s_search.textChanged.connect(self.load_sales)
+        self._register_search_scan_ctx(self.s_search, "search", "SZUKAJ W HISTORII: skanuj PAR/FV, S/N, EAN lub kartę")
         self.s_meth = QComboBox()
         self.s_meth.addItems(["Wszystkie metody", "gotówka", "karta", "BLIK", "mieszana"])
         self.s_meth.currentTextChanged.connect(self.load_sales)
@@ -2544,6 +2834,18 @@ class AmperePOSApp(QMainWindow):
         pr.addWidget(rg_b)
         kp.addLayout(pr)
 
+        to_row = QHBoxLayout()
+        to_row.addWidget(QLabel("Auto-wyłączenie kamery po (s):"))
+        self.cam_to_sp = QSpinBox()
+        self.cam_to_sp.setRange(0, 600)
+        self.cam_to_sp.setSpecialValueText("Nigdy (0)")
+        self.cam_to_sp.setValue(int(self.db.get_setting("scanner_cam_timeout_sec", "30") or 30))
+        self.cam_to_sp.setFixedWidth(100)
+        self.cam_to_sp.valueChanged.connect(lambda v: self.db.set_setting("scanner_cam_timeout_sec", str(int(v))))
+        to_row.addWidget(self.cam_to_sp)
+        to_row.addStretch()
+        kp.addLayout(to_row)
+
         qr_row = QHBoxLayout()
         self.scan_qr_lbl = QLabel()
         self.scan_qr_lbl.setFixedSize(148, 148)
@@ -2591,8 +2893,11 @@ class AmperePOSApp(QMainWindow):
         b3 = QPushButton("Reset do demo")
         b3.setObjectName("danger")
         b3.clicked.connect(lambda: self._reset_db(True))
+        b_wiz = QPushButton("Kreator konfiguracji…")
+        b_wiz.clicked.connect(self._rerun_setup_wizard)
         br2.addWidget(b2)
         br2.addWidget(b3)
+        br2.addWidget(b_wiz)
         br2.addStretch()
         bk.addLayout(br2)
         bk.addStretch()
@@ -2836,6 +3141,16 @@ class AmperePOSApp(QMainWindow):
         except Exception as e:
             QMessageBox.critical(sw, "Błąd przywracania", str(e))
 
+    def _rerun_setup_wizard(self):
+        sw = self.module_wins["settings"]
+        if not self._require_manager(sw):
+            return
+        wiz = FirstRunWizard(sw, self.db)
+        if wiz.exec():
+            self._apply_theme(wiz.chosen_theme)
+            self._reload_all_views()
+            QMessageBox.information(sw, "Kreator", "Zapisano ustawienia z kreatora konfiguracji.")
+
     def _reset_db(self, demo: bool):
         if QMessageBox.question(self.module_wins["settings"], "Reset", "Na pewno zresetować bazę danych?") != QMessageBox.Yes:
             return
@@ -2850,7 +3165,10 @@ def main():
     app.setDesktopFileName("amperepos")
     app.setWindowIcon(module_icon("home"))
     db = DB()
-    db.seed_demo()
+    if db.is_first_run():
+        wiz = FirstRunWizard(None, db)
+        if wiz.exec() != FirstRunWizard.Accepted:
+            return
     win = AmperePOSApp(db)
     win.show()
     sys.exit(app.exec())

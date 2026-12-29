@@ -140,6 +140,37 @@ CREATE TABLE IF NOT EXISTS promo_codes(
   id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL, kind TEXT NOT NULL,
   value INTEGER NOT NULL, active INTEGER DEFAULT 1,
   expires_at TEXT DEFAULT '', max_uses INTEGER DEFAULT 0, uses_count INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS shifts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  opened_at TEXT NOT NULL,
+  opened_by TEXT DEFAULT '',
+  opening_float INTEGER NOT NULL DEFAULT 0,
+  closed_at TEXT DEFAULT '',
+  closed_by TEXT DEFAULT '',
+  expected_cash INTEGER DEFAULT 0,
+  counted_cash INTEGER DEFAULT 0,
+  diff_cash INTEGER DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'open',
+  note TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS cash_ops(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  shift_id INTEGER,
+  ts TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  amount INTEGER NOT NULL,
+  reason TEXT DEFAULT '',
+  order_id INTEGER,
+  actor TEXT DEFAULT '',
+  role TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS parked_carts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts TEXT NOT NULL,
+  label TEXT DEFAULT '',
+  customer_id INTEGER,
+  total INTEGER DEFAULT 0,
+  items_count INTEGER DEFAULT 0,
+  payload_json TEXT NOT NULL,
+  created_by TEXT DEFAULT '');
 """
 
 DEFAULT_SETTINGS = {
@@ -149,6 +180,8 @@ DEFAULT_SETTINGS = {
     "seller_nip": "123-456-78-90",
     "seller_address": "ul. Przykładowa 1, 00-001 Warszawa",
     "auto_print_docs": "1",
+    "setup_completed": "0",
+    "scanner_cam_timeout_sec": "30",
 }
 
 DEMO = [
@@ -210,6 +243,11 @@ class DB:
         # Uzupełnij brakujące domyślne ustawienia bez nadpisywania istniejących
         for k, v in DEFAULT_SETTINGS.items():
             self.c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
+        # Istniejące bazy z danymi traktujemy jako już skonfigurowane (kreator nie wyskakuje po aktualizacji)
+        prod_cnt = self.c.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+        sale_cnt = self.c.execute("SELECT COUNT(*) FROM sales").fetchone()[0]
+        if prod_cnt > 0 or sale_cnt > 0:
+            self.c.execute("UPDATE settings SET value='1' WHERE key='setup_completed' AND value='0'")
         # Domyślni pracownicy na bazie istniejących PIN-ów
         emp_cnt = self.c.execute("SELECT COUNT(*) FROM employees").fetchone()[0]
         if emp_cnt == 0:
@@ -344,6 +382,11 @@ class DB:
     def seed_demo(self):
         for k, v in DEFAULT_SETTINGS.items():
             self.c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
+        # Istniejące bazy z danymi traktujemy jako już skonfigurowane (kreator nie wyskakuje po aktualizacji)
+        prod_cnt = self.c.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+        sale_cnt = self.c.execute("SELECT COUNT(*) FROM sales").fetchone()[0]
+        if prod_cnt > 0 or sale_cnt > 0:
+            self.c.execute("UPDATE settings SET value='1' WHERE key='setup_completed' AND value='0'")
         self.c.commit()
         if self.c.execute("SELECT COUNT(*) FROM products").fetchone()[0]:
             return
@@ -543,6 +586,9 @@ class DB:
         self.c.execute("INSERT INTO settings(key,value) VALUES(?,?) "
                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
         self.c.commit()
+
+    def is_first_run(self) -> bool:
+        return self.get_setting("setup_completed", "0") != "1"
 
     # --- zamówienia (brak na stanie, wiele pozycji)
     @staticmethod
@@ -1331,3 +1377,213 @@ class DB:
                              "JOIN sales s ON s.id=i.sale_id WHERE s.ts LIKE ? GROUP BY i.name "
                              "ORDER BY t DESC LIMIT 5", (day + "%",)).fetchall()
         return day, s, by, top
+
+    # ---------- ZMIANY KASOWE, KP/KW, ZALICZKI I ODŁOŻONE KOSZYKI (ETAP 2)
+    def current_shift(self):
+        return self.c.execute("SELECT * FROM shifts WHERE status='open' ORDER BY id DESC LIMIT 1").fetchone()
+
+    def get_shift(self, shift_id: int):
+        return self.c.execute("SELECT * FROM shifts WHERE id=?", (shift_id,)).fetchone()
+
+    def shifts_list(self, limit: int = 50):
+        return self.c.execute("SELECT * FROM shifts ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
+    def open_shift(self, opening_float: int, actor: str, note: str = "") -> int:
+        existing = self.current_shift()
+        if existing:
+            return int(existing["id"])
+        ts = datetime.now().isoformat(timespec="seconds")
+        cur = self.c.execute(
+            "INSERT INTO shifts(opened_at, opened_by, opening_float, status, note) VALUES(?,?,?,'open',?)",
+            (ts, actor.strip(), max(0, int(opening_float or 0)), note.strip()),
+        )
+        sid = int(cur.lastrowid)
+        self.log_audit("ZMIANA_OTWARCIE", f"Zmiana #{sid}, pogotowie: {opening_float} gr", actor=actor)
+        self.c.commit()
+        return sid
+
+    def add_cash_op(
+        self,
+        kind: str,
+        amount: int,
+        reason: str,
+        actor: str,
+        role: str = "",
+        shift_id: int | None = None,
+        order_id: int | None = None,
+    ) -> int:
+        k = (kind or "").strip().upper()
+        if k not in ("KP", "KW"):
+            raise ValueError("Dozwolone typy operacji kasowych: KP lub KW.")
+        amt = int(amount or 0)
+        if amt <= 0:
+            raise ValueError("Kwota musi być większa od 0.")
+        if shift_id is None:
+            sh = self.current_shift()
+            shift_id = int(sh["id"]) if sh else None
+        ts = datetime.now().isoformat(timespec="seconds")
+        cur = self.c.execute(
+            "INSERT INTO cash_ops(shift_id, ts, kind, amount, reason, order_id, actor, role) VALUES(?,?,?,?,?,?,?,?)",
+            (shift_id, ts, k, amt, (reason or "").strip(), order_id, (actor or "").strip(), (role or "").strip()),
+        )
+        op_id = int(cur.lastrowid)
+        ord_info = f" (zaliczka do zam. #{order_id})" if order_id else ""
+        self.log_audit(k, f"{k} #{op_id}: {amt} gr{ord_info} | {(reason or '').strip()}", actor=actor or role)
+        self.c.commit()
+        return op_id
+
+    def cash_ops_list(self, shift_id: int | None = None, limit: int = 100):
+        if shift_id is not None:
+            return self.c.execute(
+                "SELECT * FROM cash_ops WHERE shift_id=? ORDER BY id DESC LIMIT ?", (shift_id, limit)
+            ).fetchall()
+        return self.c.execute("SELECT * FROM cash_ops ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
+    def get_cash_op(self, op_id: int):
+        return self.c.execute("SELECT * FROM cash_ops WHERE id=?", (op_id,)).fetchone()
+
+    def order_deposit_total(self, order_id: int) -> int:
+        row = self.c.execute(
+            "SELECT COALESCE(SUM(amount),0) FROM cash_ops WHERE kind='KP' AND order_id=?",
+            (order_id,),
+        ).fetchone()
+        return int(row[0] or 0)
+
+    def _cash_from_method(self, method: str, total: int) -> int:
+        """Wyciąga część gotówkową z nazwy metody płatności (obsługuje płatności mieszane)."""
+        import re
+        m = (method or "").strip().lower()
+        if m == "gotówka" or m == "gotowka":
+            return int(total or 0)
+        if "got" in m:
+            mt = re.search(r"got\.?\s*([0-9]+(?:[.,][0-9]{1,2})?)", m)
+            if mt:
+                try:
+                    return int(round(float(mt.group(1).replace(",", ".")) * 100))
+                except ValueError:
+                    pass
+        return 0
+
+    def shift_summary(self, shift_id: int) -> dict:
+        sh = self.get_shift(shift_id)
+        if not sh:
+            raise ValueError("Nie znaleziono zmiany.")
+        t_start = sh["opened_at"]
+        t_end = sh["closed_at"] or "9999-12-31T23:59:59"
+
+        sales_rows = self.c.execute(
+            "SELECT id, ts, total, method FROM sales WHERE ts>=? AND ts<=? ORDER BY id",
+            (t_start, t_end),
+        ).fetchall()
+        sales_count = len(sales_rows)
+        sales_total = sum(int(r["total"] or 0) for r in sales_rows)
+        cash_sales = sum(self._cash_from_method(r["method"], int(r["total"] or 0)) for r in sales_rows)
+        card_sales = sum(int(r["total"] or 0) for r in sales_rows if (r["method"] or "").lower() == "karta")
+        blik_sales = sum(int(r["total"] or 0) for r in sales_rows if (r["method"] or "").lower() == "blik")
+        mixed_sales = sum(int(r["total"] or 0) for r in sales_rows if "mieszan" in (r["method"] or "").lower())
+
+        # Zwroty gotówkowe w oknie zmiany
+        ret_row = self.c.execute(
+            "SELECT COALESCE(SUM(refund_total),0) FROM returns WHERE ts>=? AND ts<=?",
+            (t_start, t_end),
+        ).fetchone()
+        returns_total = int(ret_row[0] or 0)
+
+        # Korekty FV rozliczane gotówką (ujemne zmniejszają stan, dodatnie zwiększają)
+        corr_rows = self.c.execute(
+            "SELECT delta_gross, settlement_method FROM invoice_corrections WHERE ts>=? AND ts<=?",
+            (t_start, t_end),
+        ).fetchall()
+        corr_cash_delta = sum(
+            int(r["delta_gross"] or 0)
+            for r in corr_rows
+            if "got" in (r["settlement_method"] or "").lower()
+        )
+
+        ops = self.c.execute(
+            "SELECT * FROM cash_ops WHERE shift_id=? OR (shift_id IS NULL AND ts>=? AND ts<=?) ORDER BY id",
+            (shift_id, t_start, t_end),
+        ).fetchall()
+        kp_total = sum(int(o["amount"] or 0) for o in ops if o["kind"] == "KP")
+        kw_total = sum(int(o["amount"] or 0) for o in ops if o["kind"] == "KW")
+
+        opening = int(sh["opening_float"] or 0)
+        expected_cash = opening + cash_sales + kp_total - kw_total - returns_total + corr_cash_delta
+        return {
+            "shift": dict(sh),
+            "sales_count": sales_count,
+            "sales_total": sales_total,
+            "cash_sales": cash_sales,
+            "card_sales": card_sales,
+            "blik_sales": blik_sales,
+            "mixed_sales": mixed_sales,
+            "returns_total": returns_total,
+            "corr_cash_delta": corr_cash_delta,
+            "kp_total": kp_total,
+            "kw_total": kw_total,
+            "expected_cash": expected_cash,
+            "ops": [dict(o) for o in ops],
+        }
+
+    def close_shift(self, shift_id: int, counted_cash: int, actor: str, note: str = "") -> dict:
+        sh = self.get_shift(shift_id)
+        if not sh:
+            raise ValueError("Nie znaleziono zmiany.")
+        if sh["status"] == "closed":
+            return self.shift_summary(shift_id)
+        ts = datetime.now().isoformat(timespec="seconds")
+        summary = self.shift_summary(shift_id)
+        expected = int(summary["expected_cash"])
+        counted = max(0, int(counted_cash or 0))
+        diff = counted - expected
+        new_note = ((sh["note"] or "") + (" | " if sh["note"] and note.strip() else "") + note.strip()).strip()
+        self.c.execute(
+            "UPDATE shifts SET closed_at=?, closed_by=?, expected_cash=?, counted_cash=?, diff_cash=?, status='closed', note=? WHERE id=?",
+            (ts, actor.strip(), expected, counted, diff, new_note, shift_id),
+        )
+        self.log_audit(
+            "ZMIANA_ZAMKNIECIE",
+            f"Raport Z zmiana #{shift_id}: oczekiwana={expected} gr, policzona={counted} gr, różnica={diff} gr",
+            actor=actor,
+        )
+        self.c.commit()
+        return self.shift_summary(shift_id)
+
+    def park_cart_save(
+        self,
+        label: str,
+        payload_json: str,
+        customer_id: int | None,
+        total: int,
+        items_count: int,
+        created_by: str,
+    ) -> int:
+        ts = datetime.now().isoformat(timespec="seconds")
+        cur = self.c.execute(
+            "INSERT INTO parked_carts(ts, label, customer_id, total, items_count, payload_json, created_by) VALUES(?,?,?,?,?,?,?)",
+            (ts, (label or "").strip(), customer_id, int(total or 0), int(items_count or 0), payload_json, (created_by or "").strip()),
+        )
+        pid = int(cur.lastrowid)
+        self.c.commit()
+        return pid
+
+    def parked_carts_list(self):
+        return self.c.execute(
+            "SELECT p.*, c.name AS customer_name FROM parked_carts p "
+            "LEFT JOIN customers c ON c.id=p.customer_id ORDER BY p.id DESC"
+        ).fetchall()
+
+    def parked_cart_count(self) -> int:
+        row = self.c.execute("SELECT COUNT(*) FROM parked_carts").fetchone()
+        return int(row[0] or 0)
+
+    def parked_cart_pop(self, parked_id: int):
+        row = self.c.execute("SELECT * FROM parked_carts WHERE id=?", (parked_id,)).fetchone()
+        if row:
+            self.c.execute("DELETE FROM parked_carts WHERE id=?", (parked_id,))
+            self.c.commit()
+        return row
+
+    def parked_cart_delete(self, parked_id: int):
+        self.c.execute("DELETE FROM parked_carts WHERE id=?", (parked_id,))
+        self.c.commit()

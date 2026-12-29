@@ -1,11 +1,11 @@
 """Wszystkie okna dialogowe PySide6 dla AmperePOS (czyste, z Esc i właściwym parentem)."""
 from __future__ import annotations
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
     QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QTableWidget,
+    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QStackedWidget, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from rtvpos.corrections import CorrectionLineInput, compute_correction
@@ -718,6 +718,11 @@ class SerialNumbersDialog(QDialog):
         wl.setSpacing(8)
 
         self._entries: list[tuple[int, str, QLineEdit]] = []
+        self._selected_idx: int = 0
+        self._target_lbl = QLabel("")
+        self._target_lbl.setObjectName("accent")
+        self._target_lbl.setStyleSheet("font-weight:700;font-size:12px;")
+        cl.addWidget(self._target_lbl)
         used: set[str] = set()
         for line_idx, pname, qty in serial_lines:
             hdr = QLabel(f"{pname}  ({qty} szt.)")
@@ -732,6 +737,7 @@ class SerialNumbersDialog(QDialog):
                 lbl.setObjectName("muted")
                 ed = QLineEdit(sn)
                 ed.setPlaceholderText("12-znakowy numer seryjny...")
+                ed.installEventFilter(self)
                 rb = QPushButton("Losuj")
                 rb.clicked.connect(lambda _=False, e=ed: self._regen_one(e))
                 row.addWidget(lbl)
@@ -742,6 +748,8 @@ class SerialNumbersDialog(QDialog):
         wl.addStretch()
         scroll.setWidget(wrap)
         cl.addWidget(scroll, 1)
+        if self._entries:
+            self._set_selected_idx(0)
 
         self.err_lbl = QLabel("")
         self.err_lbl.setObjectName("danger")
@@ -783,26 +791,41 @@ class SerialNumbersDialog(QDialog):
             ed.setText(sn)
         self.err_lbl.setText("")
 
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.FocusIn, QEvent.MouseButtonPress):
+            for idx, (_, _, ed) in enumerate(self._entries):
+                if ed is obj:
+                    self._set_selected_idx(idx)
+                    break
+        return super().eventFilter(obj, event)
+
+    def _set_selected_idx(self, idx: int):
+        if not self._entries:
+            return
+        self._selected_idx = max(0, min(int(idx), len(self._entries) - 1))
+        for i, (_, _, ed) in enumerate(self._entries):
+            if i == self._selected_idx:
+                ed.setStyleSheet("border: 2px solid #38bdf8; border-radius: 6px;")
+            else:
+                ed.setStyleSheet("")
+        self._target_lbl.setText(f"Aktywne pole do skanowania S/N: {self._entries[self._selected_idx][1]}")
+
     def current_serial_target(self) -> str:
-        focused = self.focusWidget()
-        for _, label, ed in self._entries:
-            if ed is focused:
-                return label
-        return self._entries[0][1] if self._entries else ""
+        if not self._entries:
+            return ""
+        idx = max(0, min(self._selected_idx, len(self._entries) - 1))
+        return self._entries[idx][1]
 
     def receive_serial_scan(self, code: str) -> bool:
         val = (code or "").strip()
         if not val or not self._entries:
             return False
-        focused = self.focusWidget()
-        target_idx = 0
-        for idx, (_, _, ed) in enumerate(self._entries):
-            if ed is focused:
-                target_idx = idx
-                break
-        self._entries[target_idx][2].setText(val)
+        target_idx = max(0, min(self._selected_idx, len(self._entries) - 1))
+        target_ed = self._entries[target_idx][2]
+        target_ed.setText(val)
         self.err_lbl.setText("")
         next_idx = min(target_idx + 1, len(self._entries) - 1)
+        self._set_selected_idx(next_idx)
         self._entries[next_idx][2].setFocus()
         self._entries[next_idx][2].selectAll()
         return True
@@ -1216,6 +1239,22 @@ class CustomerPickerDialog(QDialog):
             self.selected_customer = dlg.saved_customer
             self.accept()
 
+    def receive_scan(self, code: str, qty: int = 1) -> tuple[bool, str]:
+        val = (code or "").strip()
+        if not val:
+            return False, "Pusty kod"
+        self.q_ed.setText(val)
+        cu = self.db.find_customer_by_card(val)
+        if cu:
+            self.selected_customer = cu
+            self.accept()
+            return True, f"Wybrano klienta: {cu['name']}"
+        if len(self._rows) == 1:
+            self.selected_customer = self._rows[0]
+            self.accept()
+            return True, f"Wybrano klienta: {self._rows[0]['name']}"
+        return True, f"Wyszukano klienta: {val}"
+
 
 class ProductFormDialog(QDialog):
     def __init__(self, parent, db: DB, product_id: int | None = None):
@@ -1307,6 +1346,14 @@ class ProductFormDialog(QDialog):
             self.accept()
         except Exception as e:
             self.err_lbl.setText(str(e))
+
+    def receive_scan(self, code: str, qty: int = 1) -> tuple[bool, str]:
+        val = (code or "").strip()
+        if not val:
+            return False, "Pusty kod"
+        self.ean_ed.setText(val)
+        self.ean_ed.setFocus()
+        return True, f"Uzupełniono EAN: {val}"
 
 
 class PromoFormDialog(QDialog):
@@ -1768,6 +1815,22 @@ class SalePickerDialog(QDialog):
             self.selected_sale = self._rows[row]
             self.accept()
 
+    def receive_scan(self, code: str, qty: int = 1) -> tuple[bool, str]:
+        val = (code or "").strip()
+        if not val:
+            return False, "Pusty kod"
+        self.q_ed.setText(val)
+        srow = self.db.c.execute("SELECT * FROM sales WHERE UPPER(doc_number)=?", (val.upper(),)).fetchone()
+        if srow:
+            self.selected_sale = srow
+            self.accept()
+            return True, f"Wybrano dokument: {val.upper()}"
+        if len(self._rows) == 1:
+            self.selected_sale = self._rows[0]
+            self.accept()
+            return True, f"Wybrano dokument: {self._rows[0]['doc_number'] or self._rows[0]['id']}"
+        return True, f"Wyszukano dokument: {val}"
+
 
 class ClaimDialog(QDialog):
     def __init__(self, parent, db: DB, actor: str, sale_id: int | None = None):
@@ -1941,6 +2004,70 @@ class ClaimDialog(QDialog):
         self.items = self.db.sale_items(self.sale_id)
         self._prod_id = self.items[0]["product_id"] if self.items else None
         self._apply_sale_context(autofill=True)
+
+    def receive_scan(self, code: str, qty: int = 1) -> tuple[bool, str]:
+        val = (code or "").strip()
+        if not val:
+            return False, "Pusty kod"
+        up = val.upper()
+        if up.startswith(("PAR/", "FV/")):
+            srow = self.db.c.execute("SELECT id FROM sales WHERE UPPER(doc_number)=?", (up,)).fetchone()
+            if srow:
+                self.load_sale_by_id(int(srow[0]))
+                return True, f"Załadowano dokument {up} do reklamacji"
+            return False, f"Nie znaleziono dokumentu: {up}"
+        # Wyszukiwanie po numerze seryjnym (S/N) - również gdy dokument nie jest jeszcze wybrany
+        sn_hit = None
+        if self.items:
+            for idx, it in enumerate(self.items):
+                sn_txt = (it["serial_number"] if "serial_number" in it.keys() else "") or ""
+                if up in sn_txt.upper():
+                    self.item_cb.setCurrentIndex(idx)
+                    self._on_item_pick(idx)
+                    cur_note = self.note_ed.toPlainText().strip()
+                    if up not in cur_note.upper():
+                        self.note_ed.setPlainText((cur_note + " | " if cur_note else "") + f"S/N: {val}")
+                    return True, f"Znaleziono S/N {val}: {it['name']}"
+        else:
+            sn_hit = self.db.c.execute(
+                "SELECT sale_id, name, serial_number FROM sale_items WHERE UPPER(serial_number) LIKE ? ORDER BY id DESC LIMIT 1",
+                (f"%{up}%",),
+            ).fetchone()
+            if sn_hit:
+                self.load_sale_by_id(int(sn_hit["sale_id"]))
+                for idx, it in enumerate(self.items):
+                    sn_txt = (it["serial_number"] if "serial_number" in it.keys() else "") or ""
+                    if up in sn_txt.upper():
+                        self.item_cb.setCurrentIndex(idx)
+                        self._on_item_pick(idx)
+                        break
+                cur_note = self.note_ed.toPlainText().strip()
+                if up not in cur_note.upper():
+                    self.note_ed.setPlainText((cur_note + " | " if cur_note else "") + f"S/N: {val}")
+                return True, f"Załadowano dokument dla S/N {val}: {sn_hit['name']}"
+        cu = self.db.find_customer_by_card(val)
+        if cu:
+            self._cust_id = cu["id"]
+            self.cust_ed.setText(cu["name"])
+            if cu["phone"]:
+                self.phone_ed.setText(cu["phone"])
+            return True, f"Przypisano klienta do reklamacji: {cu['name']}"
+        p = self.db.find_product(val)
+        if not p:
+            rows = self.db.search_products(val)
+            p = rows[0] if len(rows) == 1 else None
+        if p and self.items:
+            for idx, it in enumerate(self.items):
+                if it["product_id"] == p["id"] or (it["name"] or "").lower() == (p["name"] or "").lower():
+                    self.item_cb.setCurrentIndex(idx)
+                    self._on_item_pick(idx)
+                    return True, f"Wybrano z paragonu: {it['name']}"
+            return False, f"Produkt „{p['name']}” nie występuje na tym paragonie"
+        if p:
+            self._prod_id = p["id"]
+            self.prod_ed.setText(p["name"])
+            return True, f"Wybrano produkt: {p['name']}"
+        return False, f"Nie rozpoznano kodu: {val}"
 
     def _pick_sale(self):
         dlg = SalePickerDialog(self, self.db)
@@ -2281,16 +2408,18 @@ class OrderDialog(QDialog):
                 return
         self.cust_link_lbl.setText("Brak powiązania z bazą klientów (dane wpisane ręcznie).")
 
+    def _apply_customer(self, cu):
+        self.selected_customer_id = cu["id"]
+        self.cust_ed.setText(str(cu["name"] or ""))
+        self.phone_ed.setText(str(cu["phone"] or ""))
+        if "email" in cu.keys() and cu["email"]:
+            self.email_ed.setText(str(cu["email"]))
+        self._update_cust_link()
+
     def _pick_customer(self):
         dlg = CustomerPickerDialog(self, self.db)
         if dlg.exec() and dlg.selected_customer:
-            cu = dlg.selected_customer
-            self.selected_customer_id = cu["id"]
-            self.cust_ed.setText(str(cu["name"] or ""))
-            self.phone_ed.setText(str(cu["phone"] or ""))
-            if "email" in cu.keys() and cu["email"]:
-                self.email_ed.setText(str(cu["email"]))
-            self._update_cust_link()
+            self._apply_customer(dlg.selected_customer)
 
     def _clear_customer(self):
         self.selected_customer_id = None
@@ -2380,3 +2509,729 @@ class OrderDialog(QDialog):
             self.accept()
         except Exception as e:
             self.err_lbl.setText(str(e))
+
+    def receive_scan(self, code: str, qty: int = 1) -> tuple[bool, str]:
+        val = (code or "").strip()
+        if not val:
+            return False, "Pusty kod"
+        cu = self.db.find_customer_by_card(val)
+        if cu:
+            self._apply_customer(cu)
+            return True, f"Klient zamówienia: {cu['name']}"
+        p = self.db.find_product(val)
+        if not p:
+            rows = self.db.search_products(val)
+            p = rows[0] if len(rows) == 1 else None
+        if p:
+            self.qty_ed.setText(str(max(1, int(qty or 1))))
+            self._add_item(p["id"], p["name"])
+            return True, f"Dodano do zamówienia: {p['name']} x{max(1, int(qty or 1))}"
+        return False, f"Nie znaleziono produktu: {val}"
+
+
+class CashOpDialog(QDialog):
+    """Formularz operacji kasowej KP (wpłata / zaliczka do zamówienia) lub KW (wypłata)."""
+
+    def __init__(self, parent, db: DB, kind: str = "KP", actor: str = "", role: str = "", order_id: int | None = None):
+        super().__init__(parent)
+        self.db = db
+        self.kind = "KW" if kind.upper() == "KW" else "KP"
+        self.actor = actor
+        self.role = role
+        self.saved_op_id: int | None = None
+        self.setWindowTitle(f"Operacja kasowa - {'Wpłata KP (w tym zaliczka)' if self.kind == 'KP' else 'Wypłata KW'}")
+        self.setWindowIcon(module_icon("sales"))
+        self.resize(480, 320)
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+
+        hdr = QLabel("Kasa Przyjmie (KP)" if self.kind == "KP" else "Kasa Wyda (KW)")
+        hdr.setObjectName("success" if self.kind == "KP" else "danger")
+        hdr.setStyleSheet("font-size:18px;font-weight:800;")
+        lay.addWidget(hdr)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        self.amount_ed = QLineEdit()
+        self.amount_ed.setPlaceholderText("np. 200,00")
+        form.addRow("Kwota (zł) *:", self.amount_ed)
+
+        self.reason_ed = QLineEdit()
+        self.reason_ed.setPlaceholderText("np. Zaliczka do zamówienia" if self.kind == "KP" else "np. Odprowadzenie gotówki do banku")
+        form.addRow("Tytułem / powód *:", self.reason_ed)
+
+        self.order_cb = QComboBox()
+        self.order_cb.addItem("(brak - zwykła operacja kasowa)", None)
+        if self.kind == "KP":
+            for o in self.db.orders_list(""):
+                if o["status"] in ("anulowane", "zakończone/rozliczone", "odebrane"):
+                    continue
+                dep = self.db.order_deposit_total(int(o["id"]))
+                dep_txt = f" [zal.: {fmt(dep)}]" if dep else ""
+                self.order_cb.addItem(f"#{o['id']} • {o['customer_name']} • {o['product_name'][:32]}{dep_txt}", int(o["id"]))
+            if order_id is not None:
+                idx = self.order_cb.findData(int(order_id))
+                if idx >= 0:
+                    self.order_cb.setCurrentIndex(idx)
+                    if not self.reason_ed.text():
+                        self.reason_ed.setText(f"Zaliczka do zamówienia #{order_id}")
+            form.addRow("Powiązane zamówienie:", self.order_cb)
+
+        self.print_cb = QCheckBox("Otwórz dowód KP/KW do druku po zapisaniu")
+        self.print_cb.setChecked(True)
+        lay.addLayout(form)
+        lay.addWidget(self.print_cb)
+
+        self.err_lbl = QLabel("")
+        self.err_lbl.setObjectName("danger")
+        self.err_lbl.setWordWrap(True)
+        lay.addWidget(self.err_lbl)
+        lay.addStretch()
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        ok_b = QPushButton(f"Zapisz {self.kind}")
+        ok_b.setObjectName("success" if self.kind == "KP" else "danger")
+        ok_b.clicked.connect(self._save)
+        ca_b = QPushButton("Anuluj (Esc)")
+        ca_b.clicked.connect(self.reject)
+        btns.addWidget(ok_b)
+        btns.addWidget(ca_b)
+        lay.addLayout(btns)
+        self.amount_ed.setFocus()
+
+    def _save(self):
+        raw = self.amount_ed.text().strip().replace(" ", "").replace(",", ".")
+        try:
+            amt = int(round(float(raw) * 100))
+        except ValueError:
+            self.err_lbl.setText("Podaj poprawną kwotę (np. 150,00).")
+            return
+        if amt <= 0:
+            self.err_lbl.setText("Kwota musi być większa od 0.")
+            return
+        reason = self.reason_ed.text().strip()
+        if not reason:
+            self.err_lbl.setText("Podaj powód / tytuł operacji.")
+            return
+        oid = self.order_cb.currentData() if self.kind == "KP" else None
+        try:
+            op_id = self.db.add_cash_op(self.kind, amt, reason, actor=self.actor, role=self.role, order_id=oid)
+            self.saved_op_id = op_id
+            if self.print_cb.isChecked():
+                from rtvpos.shift_report import open_cash_op_print
+                open_cash_op_print(self.db, op_id)
+            self.accept()
+        except Exception as e:
+            self.err_lbl.setText(str(e))
+
+
+class ShiftDialog(QDialog):
+    """Panel zarządzania zmianą kasową, operacjami KP/KW oraz raportami X/Z."""
+
+    def __init__(self, parent, db: DB, actor: str, role: str, require_manager_cb):
+        super().__init__(parent)
+        self.db = db
+        self.actor = actor
+        self.role = role
+        self._require_manager = require_manager_cb
+        self.setWindowTitle("Zmiana kasowa i raporty X / Z")
+        self.setWindowIcon(module_icon("sales"))
+        self.resize(860, 620)
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+
+        self.status_lbl = QLabel("")
+        self.status_lbl.setStyleSheet("font-size:15px;font-weight:800;")
+        lay.addWidget(self.status_lbl)
+
+        self.sum_lbl = QLabel("")
+        self.sum_lbl.setWordWrap(True)
+        self.sum_lbl.setStyleSheet("font-size:13px;padding:10px;border:1px solid #334155;border-radius:8px;")
+        lay.addWidget(self.sum_lbl)
+
+        btns = QHBoxLayout()
+        self.open_b = QPushButton("Otwórz zmianę")
+        self.open_b.setObjectName("success")
+        self.open_b.clicked.connect(self._open_shift)
+        self.kp_b = QPushButton("Wpłata KP (zaliczka)")
+        self.kp_b.setObjectName("primary")
+        self.kp_b.clicked.connect(lambda: self._cash_op("KP"))
+        self.kw_b = QPushButton("Wypłata KW")
+        self.kw_b.setObjectName("danger")
+        self.kw_b.clicked.connect(lambda: self._cash_op("KW"))
+        self.rx_b = QPushButton("Raport X (podgląd)")
+        self.rx_b.clicked.connect(self._print_x)
+        self.rz_b = QPushButton("Zamknij zmianę (Raport Z)")
+        self.rz_b.setObjectName("accentBtn")
+        self.rz_b.clicked.connect(self._close_shift)
+        for b in (self.open_b, self.kp_b, self.kw_b, self.rx_b, self.rz_b):
+            btns.addWidget(b)
+        lay.addLayout(btns)
+
+        lay.addWidget(QLabel("Operacje KP / KW bieżącej zmiany (lub ostatnie):"))
+        self.ops_tbl = QTableWidget(0, 6)
+        self.ops_tbl.setHorizontalHeaderLabels(["Dok.", "Data", "Tytułem", "Zam.", "Wystawił", "Kwota"])
+        self.ops_tbl.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.ops_tbl.setSelectionBehavior(QTableWidget.SelectRows)
+        self.ops_tbl.verticalHeader().setVisible(False)
+        self.ops_tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        self.ops_tbl.horizontalHeader().setStretchLastSection(True)
+        lay.addWidget(self.ops_tbl, 1)
+
+        sh_row = QHBoxLayout()
+        sh_row.addWidget(QLabel("Historia zmian (Raporty Z):"))
+        sh_row.addStretch()
+        reprint_b = QPushButton("Drukuj wybrany raport Z")
+        reprint_b.clicked.connect(self._reprint_selected_z)
+        sh_row.addWidget(reprint_b)
+        lay.addLayout(sh_row)
+
+        self.sh_tbl = QTableWidget(0, 7)
+        self.sh_tbl.setHorizontalHeaderLabels(["#", "Otwarto", "Zamknięto", "Status", "Oczekiwana", "Policzona", "Różnica"])
+        self.sh_tbl.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.sh_tbl.setSelectionBehavior(QTableWidget.SelectRows)
+        self.sh_tbl.verticalHeader().setVisible(False)
+        self.sh_tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        self.sh_tbl.horizontalHeader().setStretchLastSection(True)
+        lay.addWidget(self.sh_tbl, 1)
+
+        foot = QHBoxLayout()
+        foot.addStretch()
+        cl = QPushButton("Zamknij (Esc)")
+        cl.clicked.connect(self.accept)
+        foot.addWidget(cl)
+        lay.addLayout(foot)
+
+        self.refresh()
+
+    def refresh(self):
+        sh = self.db.current_shift()
+        if sh:
+            s = self.db.shift_summary(int(sh["id"]))
+            self.status_lbl.setText(f"OTWARTA ZMIANA #{sh['id']}  •  Otwarto: {sh['opened_at'].replace('T', ' ')} ({sh['opened_by'] or '-'})")
+            self.status_lbl.setObjectName("success")
+            self.sum_lbl.setText(
+                f"Pogotowie: {fmt(int(sh['opening_float'] or 0))}   |   "
+                f"Transakcji: {s['sales_count']} ({fmt(s['sales_total'])})   |   "
+                f"Sprzedaż got.: {fmt(s['cash_sales'])}\n"
+                f"KP: +{fmt(s['kp_total'])}   |   "
+                f"KW: -{fmt(s['kw_total'])}   |   "
+                f"Zwroty: -{fmt(s['returns_total'])}   |   "
+                f"Oczekiwana gotówka w szufladzie: {fmt(s['expected_cash'])}"
+            )
+            self.open_b.setEnabled(False)
+            self.rx_b.setEnabled(True)
+            self.rz_b.setEnabled(True)
+            ops = s["ops"]
+        else:
+            self.status_lbl.setText("Brak otwartej zmiany kasowej.")
+            self.status_lbl.setObjectName("warn")
+            self.sum_lbl.setText("Otwórz zmianę, aby rejestrować raporty X/Z oraz stan szuflady. (Wpłatę KP możesz dodać również poza zmianą.)")
+            self.open_b.setEnabled(True)
+            self.rx_b.setEnabled(False)
+            self.rz_b.setEnabled(False)
+            ops = [dict(o) for o in self.db.cash_ops_list(limit=30)]
+
+        self.status_lbl.style().unpolish(self.status_lbl)
+        self.status_lbl.style().polish(self.status_lbl)
+
+        self.ops_tbl.setRowCount(0)
+        for op in ops:
+            r = self.ops_tbl.rowCount()
+            self.ops_tbl.insertRow(r)
+            sign = "+" if op["kind"] == "KP" else "-"
+            self.ops_tbl.setItem(r, 0, QTableWidgetItem(f"{op['kind']} #{op['id']}"))
+            self.ops_tbl.setItem(r, 1, QTableWidgetItem(op["ts"].replace("T", " ")))
+            self.ops_tbl.setItem(r, 2, QTableWidgetItem(op["reason"] or "-"))
+            self.ops_tbl.setItem(r, 3, QTableWidgetItem(f"#{op['order_id']}" if op.get("order_id") else "-"))
+            self.ops_tbl.setItem(r, 4, QTableWidgetItem(op["actor"] or "-"))
+            it = QTableWidgetItem(f"{sign}{fmt(int(op['amount'] or 0))}")
+            it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.ops_tbl.setItem(r, 5, it)
+
+        self.sh_tbl.setRowCount(0)
+        for row_s in self.db.shifts_list(50):
+            r = self.sh_tbl.rowCount()
+            self.sh_tbl.insertRow(r)
+            it0 = QTableWidgetItem(str(row_s["id"]))
+            it0.setData(Qt.UserRole, int(row_s["id"]))
+            self.sh_tbl.setItem(r, 0, it0)
+            self.sh_tbl.setItem(r, 1, QTableWidgetItem(row_s["opened_at"].replace("T", " ")))
+            self.sh_tbl.setItem(r, 2, QTableWidgetItem(row_s["closed_at"].replace("T", " ") if row_s["closed_at"] else "-"))
+            self.sh_tbl.setItem(r, 3, QTableWidgetItem("Otwarta" if row_s["status"] == "open" else "Zamknięta"))
+            for ci, val in ((4, row_s["expected_cash"]), (5, row_s["counted_cash"]), (6, row_s["diff_cash"])):
+                it = QTableWidgetItem(fmt(int(val or 0)) if row_s["status"] == "closed" else "-")
+                it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.sh_tbl.setItem(r, ci, it)
+
+    def _open_shift(self):
+        val, ok = QInputDialog.getDouble(self, "Otwarcie zmiany", "Pogotowie kasowe w szufladzie (zł):", 0.0, 0.0, 100000.0, 2)
+        if not ok:
+            return
+        self.db.open_shift(int(round(val * 100)), actor=self.actor)
+        self.refresh()
+
+    def _cash_op(self, kind: str):
+        if kind == "KW" and not self._require_manager(self):
+            return
+        dlg = CashOpDialog(self, self.db, kind=kind, actor=self.actor, role=self.role)
+        if dlg.exec():
+            self.refresh()
+
+    def _print_x(self):
+        sh = self.db.current_shift()
+        if not sh:
+            return
+        from rtvpos.shift_report import open_shift_report_print
+        open_shift_report_print(self.db, int(sh["id"]), "X")
+
+    def _close_shift(self):
+        sh = self.db.current_shift()
+        if not sh:
+            return
+        if not self._require_manager(self):
+            return
+        s = self.db.shift_summary(int(sh["id"]))
+        exp_pln = s["expected_cash"] / 100.0
+        counted, ok = QInputDialog.getDouble(
+            self,
+            "Zamknięcie zmiany (Raport Z)",
+            f"Oczekiwana gotówka: {fmt(s['expected_cash'])}\nPodaj policzoną gotówkę w szufladzie (zł):",
+            exp_pln,
+            0.0,
+            500000.0,
+            2,
+        )
+        if not ok:
+            return
+        self.db.close_shift(int(sh["id"]), int(round(counted * 100)), actor=self.actor)
+        from rtvpos.shift_report import open_shift_report_print
+        open_shift_report_print(self.db, int(sh["id"]), "Z")
+        self.refresh()
+
+    def _reprint_selected_z(self):
+        r = self.sh_tbl.currentRow()
+        if r < 0:
+            return
+        it = self.sh_tbl.item(r, 0)
+        if not it:
+            return
+        sid = it.data(Qt.UserRole)
+        if sid:
+            from rtvpos.shift_report import open_shift_report_print
+            sh = self.db.get_shift(int(sid))
+            rtype = "Z" if sh and sh["status"] == "closed" else "X"
+            open_shift_report_print(self.db, int(sid), rtype)
+
+
+class ParkedCartsDialog(QDialog):
+    """Lista trwałych odłożonych koszyków zapisanych w bazie SQLite."""
+
+    def __init__(self, parent, db: DB):
+        super().__init__(parent)
+        self.db = db
+        self.restore_id: int | None = None
+        self.setWindowTitle("Odłożone koszyki")
+        self.setWindowIcon(module_icon("sale"))
+        self.resize(760, 420)
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+
+        self.tbl = QTableWidget(0, 6)
+        self.tbl.setHorizontalHeaderLabels(["#", "Data", "Etykieta", "Klient", "Pozycji", "Suma"])
+        self.tbl.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tbl.setSelectionBehavior(QTableWidget.SelectRows)
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        self.tbl.horizontalHeader().setStretchLastSection(True)
+        self.tbl.doubleClicked.connect(self._restore)
+        lay.addWidget(self.tbl, 1)
+
+        btns = QHBoxLayout()
+        del_b = QPushButton("Usuń zaznaczony")
+        del_b.setObjectName("danger")
+        del_b.clicked.connect(self._delete)
+        btns.addWidget(del_b)
+        btns.addStretch()
+        res_b = QPushButton("Przywróć koszyk")
+        res_b.setObjectName("success")
+        res_b.clicked.connect(self._restore)
+        ca_b = QPushButton("Zamknij (Esc)")
+        ca_b.clicked.connect(self.reject)
+        btns.addWidget(res_b)
+        btns.addWidget(ca_b)
+        lay.addLayout(btns)
+
+        self.refresh()
+
+    def refresh(self):
+        self.tbl.setRowCount(0)
+        for row in self.db.parked_carts_list():
+            r = self.tbl.rowCount()
+            self.tbl.insertRow(r)
+            it0 = QTableWidgetItem(str(row["id"]))
+            it0.setData(Qt.UserRole, int(row["id"]))
+            self.tbl.setItem(r, 0, it0)
+            self.tbl.setItem(r, 1, QTableWidgetItem(row["ts"].replace("T", " ")))
+            self.tbl.setItem(r, 2, QTableWidgetItem(row["label"] or "-"))
+            self.tbl.setItem(r, 3, QTableWidgetItem(row["customer_name"] or "-"))
+            it_cnt = QTableWidgetItem(str(row["items_count"]))
+            it_cnt.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.tbl.setItem(r, 4, it_cnt)
+            it_tot = QTableWidgetItem(fmt(int(row["total"] or 0)))
+            it_tot.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.tbl.setItem(r, 5, it_tot)
+
+    def _sel_id(self) -> int | None:
+        r = self.tbl.currentRow()
+        if r < 0:
+            return None
+        it = self.tbl.item(r, 0)
+        return int(it.data(Qt.UserRole)) if it else None
+
+    def _restore(self):
+        pid = self._sel_id()
+        if pid is not None:
+            self.restore_id = pid
+            self.accept()
+
+    def _delete(self):
+        pid = self._sel_id()
+        if pid is not None and QMessageBox.question(self, "Usuń koszyk", "Usunąć odłożony koszyk?") == QMessageBox.Yes:
+            self.db.parked_cart_delete(pid)
+            self.refresh()
+
+
+class FirstRunWizard(QDialog):
+    """3-krokowy kreator pierwszego uruchomienia AmperePOS."""
+
+    def __init__(self, parent, db: DB):
+        super().__init__(parent)
+        self.db = db
+        self.loaded_demo = False
+        self.chosen_theme = db.get_setting("theme", "dark")
+        self.setWindowTitle("AmperePOS - Kreator pierwszego uruchomienia")
+        self.setWindowIcon(module_icon("home"))
+        self.resize(620, 440)
+        self.setModal(True)
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(12)
+
+        hdr = QLabel("Witamy w AmperePOS!")
+        hdr.setObjectName("accent")
+        hdr.setStyleSheet("font-size:20px;font-weight:800;")
+        lay.addWidget(hdr)
+
+        self.step_lbl = QLabel("Krok 1 z 3 - Dane firmy (sprzedawca)")
+        self.step_lbl.setObjectName("muted")
+        self.step_lbl.setStyleSheet("font-size:12px;font-weight:700;")
+        lay.addWidget(self.step_lbl)
+
+        self.stack = QStackedWidget()
+        lay.addWidget(self.stack, 1)
+
+        # Krok 1: Dane firmy
+        p1 = QFrame()
+        p1.setObjectName("card")
+        f1 = QFormLayout(p1)
+        f1.setContentsMargins(16, 16, 16, 16)
+        f1.setSpacing(10)
+        self.w_name = QLineEdit(db.get_setting("seller_name", "RTV Elektronik Sp. z o.o."))
+        self.w_nip = QLineEdit(db.get_setting("seller_nip", ""))
+        self.w_nip.setPlaceholderText("np. 123-456-78-90")
+        self.w_addr = QLineEdit(db.get_setting("seller_address", ""))
+        self.w_addr.setPlaceholderText("ul. Przykładowa 1, 00-001 Warszawa")
+        f1.addRow("Nazwa firmy / sklepu *:", self.w_name)
+        f1.addRow("NIP:", self.w_nip)
+        f1.addRow("Adres:", self.w_addr)
+        note1 = QLabel("Dane pojawią się na paragonach, fakturach VAT, korektach i raportach.")
+        note1.setObjectName("muted")
+        note1.setWordWrap(True)
+        f1.addRow("", note1)
+        self.stack.addWidget(p1)
+
+        # Krok 2: Konta i motyw
+        p2 = QFrame()
+        p2.setObjectName("card")
+        f2 = QFormLayout(p2)
+        f2.setContentsMargins(16, 16, 16, 16)
+        f2.setSpacing(10)
+        self.w_admin_pin = QLineEdit()
+        self.w_admin_pin.setEchoMode(QLineEdit.Password)
+        self.w_admin_pin.setPlaceholderText("Zostaw puste, aby tymczasowo zostawić 1234")
+        self.w_cashier_pin = QLineEdit()
+        self.w_cashier_pin.setEchoMode(QLineEdit.Password)
+        self.w_cashier_pin.setPlaceholderText("Zostaw puste, aby tymczasowo zostawić 0000")
+        f2.addRow("Nowy PIN Menadżera (ADMIN):", self.w_admin_pin)
+        f2.addRow("Nowy PIN Sprzedawcy (KASA1):", self.w_cashier_pin)
+        seg_row, _, _, self._get_w_theme = _seg_group(
+            ["Ciemny", "Jasny"],
+            "Ciemny" if self.chosen_theme == "dark" else "Jasny",
+        )
+        f2.addRow("Domyślny motyw interfejsu:", seg_row)
+        warn2 = QLabel("Ze względów bezpieczeństwa zalecamy ustawienie własnych 4-8 cyfrowych PIN-ów.")
+        warn2.setObjectName("warn")
+        warn2.setWordWrap(True)
+        f2.addRow("", warn2)
+        self.stack.addWidget(p2)
+
+        # Krok 3: Baza startowa
+        p3 = QFrame()
+        p3.setObjectName("card")
+        l3 = QVBoxLayout(p3)
+        l3.setContentsMargins(16, 16, 16, 16)
+        l3.setSpacing(10)
+        l3.addWidget(QLabel("Wybierz zawartość startową bazy danych:"))
+        self.w_demo_cb = QCheckBox("Załaduj przykładowe dane demo (produkty RTV i 2 klientów)")
+        self.w_demo_cb.setChecked(False)
+        l3.addWidget(self.w_demo_cb)
+        from rtvpos.config import user_data_dir
+        path_info = QLabel(
+            f"Dane aplikacji (baza SQLite, backupy, certyfikaty skanera) są zapisywane w:\n{user_data_dir()}"
+        )
+        path_info.setObjectName("muted")
+        path_info.setWordWrap(True)
+        path_info.setStyleSheet("font-size:12px;")
+        l3.addWidget(path_info)
+        l3.addStretch()
+        self.stack.addWidget(p3)
+
+        self.err_lbl = QLabel("")
+        self.err_lbl.setObjectName("danger")
+        self.err_lbl.setWordWrap(True)
+        lay.addWidget(self.err_lbl)
+
+        btns = QHBoxLayout()
+        self.back_b = QPushButton("← Wstecz")
+        self.back_b.clicked.connect(self._prev)
+        self.back_b.setEnabled(False)
+        btns.addWidget(self.back_b)
+        btns.addStretch()
+        self.next_b = QPushButton("Dalej →")
+        self.next_b.setObjectName("primary")
+        self.next_b.clicked.connect(self._next)
+        btns.addWidget(self.next_b)
+        lay.addLayout(btns)
+
+    def _update_nav(self):
+        idx = self.stack.currentIndex()
+        titles = [
+            "Krok 1 z 3 - Dane firmy (sprzedawca)",
+            "Krok 2 z 3 - Konta i motyw interfejsu",
+            "Krok 3 z 3 - Baza startowa",
+        ]
+        self.step_lbl.setText(titles[idx])
+        self.back_b.setEnabled(idx > 0)
+        if idx == 2:
+            self.next_b.setText("Zakończ konfigurację")
+            self.next_b.setObjectName("success")
+        else:
+            self.next_b.setText("Dalej →")
+            self.next_b.setObjectName("primary")
+        self.next_b.style().unpolish(self.next_b)
+        self.next_b.style().polish(self.next_b)
+
+    def _prev(self):
+        self.err_lbl.setText("")
+        idx = self.stack.currentIndex()
+        if idx > 0:
+            self.stack.setCurrentIndex(idx - 1)
+            self._update_nav()
+
+    def _next(self):
+        self.err_lbl.setText("")
+        idx = self.stack.currentIndex()
+        if idx == 0:
+            if not self.w_name.text().strip():
+                self.err_lbl.setText("Podaj nazwę firmy / sklepu.")
+                return
+            self.stack.setCurrentIndex(1)
+            self._update_nav()
+            return
+        if idx == 1:
+            ap = self.w_admin_pin.text().strip()
+            cp = self.w_cashier_pin.text().strip()
+            if ap and (not ap.isdigit() or not (4 <= len(ap) <= 8)):
+                self.err_lbl.setText("PIN Menadżera musi zawierać 4-8 cyfr.")
+                return
+            if cp and (not cp.isdigit() or not (4 <= len(cp) <= 8)):
+                self.err_lbl.setText("PIN Sprzedawcy musi zawierać 4-8 cyfr.")
+                return
+            self.stack.setCurrentIndex(2)
+            self._update_nav()
+            return
+        # Krok 3: zapisz wszystko
+        self.db.set_setting("seller_name", self.w_name.text().strip())
+        self.db.set_setting("seller_nip", self.w_nip.text().strip())
+        self.db.set_setting("seller_address", self.w_addr.text().strip())
+        mode = "dark" if self._get_w_theme() == "Ciemny" else "light"
+        self.chosen_theme = mode
+        self.db.set_setting("theme", mode)
+
+        ap = self.w_admin_pin.text().strip()
+        cp = self.w_cashier_pin.text().strip()
+        if ap:
+            self.db.set_setting("admin_pin", ap)
+            self.db.c.execute("UPDATE employees SET pin=? WHERE UPPER(login)='ADMIN'", (ap,))
+        if cp:
+            self.db.set_setting("cashier_pin", cp)
+            self.db.c.execute("UPDATE employees SET pin=? WHERE UPPER(login)='KASA1'", (cp,))
+        if self.w_demo_cb.isChecked():
+            self.db.seed_demo()
+            self.loaded_demo = True
+        self.db.set_setting("setup_completed", "1")
+        self.db.log_audit("KONFIGURACJA", "Zakończono kreator pierwszego uruchomienia", actor="ADMIN")
+        self.db.c.commit()
+        self.accept()
+
+
+class DeliveryDialog(QDialog):
+    """Tryb przyjęcia dostawy (+stan) współpracujący kontekstowo z mobilnym skanerem."""
+
+    def __init__(self, parent, db: DB, actor: str = "", on_stock_change=None):
+        super().__init__(parent)
+        self.db = db
+        self.actor = actor
+        self._on_stock_change = on_stock_change
+        self.entries: list[dict] = []
+        self.setWindowTitle("Przyjęcie dostawy (tryb skanera)")
+        self.setWindowIcon(module_icon("products"))
+        self.resize(740, 480)
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+
+        info = QLabel("Skaner na telefonie automatycznie przełączył się w TRYB DOSTAWY (+stan na magazyn).\nMożesz skanować produkty telefonem lub dodawać je ręcznie poniżej.")
+        info.setObjectName("accent")
+        info.setWordWrap(True)
+        lay.addWidget(info)
+
+        row = QHBoxLayout()
+        self.code_ed = QLineEdit()
+        self.code_ed.setPlaceholderText("EAN / SKU / nazwa produktu...")
+        self.code_ed.returnPressed.connect(self._manual_add)
+        self.qty_sp = QSpinBox()
+        self.qty_sp.setRange(1, 9999)
+        self.qty_sp.setValue(1)
+        self.qty_sp.setFixedWidth(74)
+        add_b = QPushButton("+ Przyjmij na stan")
+        add_b.setObjectName("success")
+        add_b.clicked.connect(self._manual_add)
+        row.addWidget(self.code_ed, 1)
+        row.addWidget(QLabel("Ilość:"))
+        row.addWidget(self.qty_sp)
+        row.addWidget(add_b)
+        lay.addLayout(row)
+
+        self.tbl = QTableWidget(0, 4)
+        self.tbl.setHorizontalHeaderLabels(["Produkt", "EAN / SKU", "Dodano", "Stan po przyjęciu"])
+        self.tbl.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tbl.setSelectionBehavior(QTableWidget.SelectRows)
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        self.tbl.horizontalHeader().setStretchLastSection(True)
+        self.tbl.setColumnWidth(0, 320)
+        self.tbl.setColumnWidth(1, 140)
+        self.tbl.setColumnWidth(2, 90)
+        lay.addWidget(self.tbl, 1)
+
+        self.sum_lbl = QLabel("Łącznie przyjęto: 0 operacji / 0 szt.")
+        self.sum_lbl.setStyleSheet("font-weight:700;")
+        lay.addWidget(self.sum_lbl)
+
+        self.msg_lbl = QLabel("")
+        self.msg_lbl.setObjectName("muted")
+        lay.addWidget(self.msg_lbl)
+
+        btns = QHBoxLayout()
+        self.undo_b = QPushButton("↩ Cofnij ostatnie")
+        self.undo_b.clicked.connect(self._undo_btn)
+        self.undo_b.setEnabled(False)
+        btns.addWidget(self.undo_b)
+        btns.addStretch()
+        cl_b = QPushButton("Zakończ przyjęcie (Esc)")
+        cl_b.setObjectName("primary")
+        cl_b.clicked.connect(self.accept)
+        btns.addWidget(cl_b)
+        lay.addLayout(btns)
+        self.code_ed.setFocus()
+
+    def _manual_add(self):
+        code = self.code_ed.text().strip()
+        if not code:
+            return
+        ok, msg = self.receive_scan(code, qty=self.qty_sp.value())
+        self.msg_lbl.setText(msg)
+        if ok:
+            self.code_ed.clear()
+            self.qty_sp.setValue(1)
+        self.code_ed.setFocus()
+
+    def _refresh(self):
+        self.tbl.setRowCount(0)
+        for e in reversed(self.entries):
+            r = self.tbl.rowCount()
+            self.tbl.insertRow(r)
+            self.tbl.setItem(r, 0, QTableWidgetItem(e["name"]))
+            self.tbl.setItem(r, 1, QTableWidgetItem(e["code"]))
+            it_q = QTableWidgetItem(f"+{e['qty']}")
+            it_q.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.tbl.setItem(r, 2, it_q)
+            it_s = QTableWidgetItem(str(e["new_stock"]))
+            it_s.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.tbl.setItem(r, 3, it_s)
+        total_qty = sum(e["qty"] for e in self.entries)
+        self.sum_lbl.setText(f"Łącznie przyjęto: {len(self.entries)} operacji / {total_qty} szt.")
+        self.undo_b.setEnabled(bool(self.entries))
+
+    def receive_scan(self, code: str, qty: int = 1) -> tuple[bool, str]:
+        val = (code or "").strip()
+        if not val:
+            return False, "Pusty kod."
+        q = max(1, int(qty or 1))
+        p = self.db.find_product(val)
+        if not p:
+            rows = self.db.search_products(val)
+            p = rows[0] if len(rows) == 1 else None
+        if not p:
+            self.msg_lbl.setText(f"Nie znaleziono produktu: {val}")
+            return False, f"Nie znaleziono produktu: {val}"
+        self.db.adjust_stock(p["id"], q)
+        new_stock = int(self.db.c.execute("SELECT stock FROM products WHERE id=?", (p["id"],)).fetchone()[0])
+        self.db.log_audit("DOSTAWA_SKANER", f"+{q} szt. -> {p['name']} (stan: {new_stock})", actor=self.actor)
+        self.entries.append({
+            "product_id": p["id"],
+            "name": p["name"],
+            "code": (p["ean"] or p["sku"] or val),
+            "qty": q,
+            "new_stock": new_stock,
+        })
+        self._refresh()
+        msg = f"Przyjęto +{q} szt.: {p['name']} (stan: {new_stock})"
+        self.msg_lbl.setText(msg)
+        if self._on_stock_change:
+            self._on_stock_change()
+        return True, msg
+
+    def undo_last(self, code: str = "", qty: int | None = None) -> tuple[bool, str]:
+        if not self.entries:
+            return False, "Brak wpisów do cofnięcia."
+        e = self.entries.pop()
+        q = int(e["qty"])
+        self.db.adjust_stock(e["product_id"], -q)
+        new_stock = int(self.db.c.execute("SELECT stock FROM products WHERE id=?", (e["product_id"],)).fetchone()[0])
+        self.db.log_audit("DOSTAWA_COFN", f"-{q} szt. -> {e['name']} (stan: {new_stock})", actor=self.actor)
+        self._refresh()
+        msg = f"Cofnięto -{q} szt.: {e['name']} (stan: {new_stock})"
+        self.msg_lbl.setText(msg)
+        if self._on_stock_change:
+            self._on_stock_change()
+        return True, msg
+
+    def _undo_btn(self):
+        self.undo_last()

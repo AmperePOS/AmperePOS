@@ -300,11 +300,10 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
 
     <div class="menu-sec">Tryb pracy</div>
-    <div class="seg" style="margin-bottom:6px">
+    <div class="seg" style="grid-template-columns:repeat(3,1fr);margin-bottom:6px">
       <button id="m_pos" class="active" onclick="setMode('pos');toggleMenu(false)">Do kasy</button>
-      <button id="m_check" onclick="setMode('check');toggleMenu(false)">Sprawdź cenę</button>
-      <button id="m_restock" onclick="setMode('restock');toggleMenu(false)">Dostawa +</button>
-      <button id="m_kb" onclick="setMode('kb');toggleMenu(false)">Klawiatura PC</button>
+      <button id="m_check" onclick="setMode('check');toggleMenu(false)">Sprawdź</button>
+      <button id="m_kb" onclick="setMode('kb');toggleMenu(false)">Klawiatura</button>
     </div>
 
     <div id="qtyRow" class="qty-row" style="margin-top:6px;margin-bottom:4px">
@@ -314,7 +313,6 @@ HTML_PAGE = """<!DOCTYPE html>
       <button id="q3" onclick="setQty(3)">x3</button>
       <button id="q5" onclick="setQty(5)">x5</button>
     </div>
-    <button id="bulkMenuBtn" style="display:none;width:100%;margin-top:6px;background:#1e293b;border:1px solid #334155;padding:11px 10px;font-size:13px" onclick="toggleBulkRestock()">Skanowanie masowe: WYŁ.</button>
 
     <div class="menu-sec">Kasa i terminal</div>
     <div class="card" style="margin-bottom:6px;padding:10px 12px;background:#0b1120">
@@ -326,12 +324,11 @@ HTML_PAGE = """<!DOCTYPE html>
       </div>
     </div>
 
-    <div class="menu-sec">Pozostałe opcje</div>
+    <div class="menu-sec">Więcej</div>
     <div class="menu-grid">
-      <button id="camToggleBtn" style="background:#1e293b;border:1px solid #334155" onclick="toggleCamera();toggleMenu(false)">Włącz kamerę</button>
       <button style="background:#1e293b;border:1px solid #334155" onclick="toggleHistory();toggleMenu(false)">Historia skanów</button>
-      <button id="installBtn" onclick="installPwa();toggleMenu(false)" style="display:none;background:#0284c7">Zainstaluj aplikację</button>
       <a href="/ca.crt" class="menu-link">Certyfikat CA</a>
+      <button id="installBtn" onclick="installPwa();toggleMenu(false)" style="display:none;background:#0284c7">Zainstaluj aplikację</button>
       <button style="background:#7f1d1d;color:#fee2e2;border-color:#991b1b" onclick="unpair();toggleMenu(false)">Rozparuj</button>
     </div>
   </div>
@@ -351,6 +348,10 @@ HTML_PAGE = """<!DOCTYPE html>
     <div id="bulkBar" style="display:none;gap:8px;align-items:center;justify-content:space-between;background:#0f172a;border:1px solid #334155;border-radius:10px;padding:8px 10px;margin-bottom:8px">
       <div id="bulkInfo" style="font-size:12px;font-weight:700;color:#cbd5e1">Dostawa • masowe WYŁ.</div>
       <button id="bulkToggleBtn" style="padding:7px 12px;font-size:12px;background:#1e293b;border-color:#38bdf8" onclick="toggleBulkRestock()">Włącz masowe</button>
+    </div>
+
+    <div class="row" style="margin-bottom:8px">
+      <button id="camMainBtn" style="flex:1;padding:10px 12px;font-size:13px;background:#1e293b;border-color:#38bdf8" onclick="toggleCamera()">📷 Włącz kamerę</button>
     </div>
 
     <div id="scanBox">
@@ -475,7 +476,21 @@ let triggerArmed = false;
 let bulkRestock = false;
 let bulkCount = 0;
 let bulkQty = 0;
+let currentContext = 'pos';
+let camTimeoutSec = 30;
+let camIdleTimer = null;
 const undoStack = [];
+
+function resetCamIdleTimer() {
+  if (camIdleTimer) { clearTimeout(camIdleTimer); camIdleTimer = null; }
+  if (!scanning || !camTimeoutSec || camTimeoutSec <= 0) return;
+  camIdleTimer = setTimeout(() => {
+    if (scanning) {
+      stopScan();
+      setStatus(`Kamera wyłączona po ${camTimeoutSec} s bezczynności`);
+    }
+  }, camTimeoutSec * 1000);
+}
 
 function updateUndoBtn() {
   const b = document.getElementById('undoBtn');
@@ -489,17 +504,10 @@ function updateUndoBtn() {
 
 function updateBulkUI() {
   const bar = document.getElementById('bulkBar');
-  const mbtn = document.getElementById('bulkMenuBtn');
   const tbtn = document.getElementById('bulkToggleBtn');
   const info = document.getElementById('bulkInfo');
-  const isRestock = (mode === 'restock');
-  if (bar) bar.style.display = isRestock ? 'flex' : 'none';
-  if (mbtn) {
-    mbtn.style.display = isRestock ? 'block' : 'none';
-    mbtn.textContent = bulkRestock ? 'Skanowanie masowe: WŁ.' : 'Skanowanie masowe: WYŁ.';
-    mbtn.style.background = bulkRestock ? '#065f46' : '#1e293b';
-    mbtn.style.borderColor = bulkRestock ? '#22c55e' : '#334155';
-  }
+  const isDelivery = (currentContext === 'delivery');
+  if (bar) bar.style.display = isDelivery ? 'flex' : 'none';
   if (tbtn) {
     tbtn.textContent = bulkRestock ? 'Wyłącz masowe' : 'Włącz masowe';
     tbtn.style.background = bulkRestock ? '#065f46' : '#1e293b';
@@ -520,7 +528,7 @@ function toggleBulkRestock() {
     setStatus('Tryb masowy dostawy WŁ. - naciśnij SKANUJ');
   } else {
     setStatus('Tryb masowy dostawy WYŁ.');
-    if (triggerArmed) stopScan();
+    if (triggerArmed) setArmed(false);
   }
   updateBulkUI();
 }
@@ -543,7 +551,7 @@ function setArmed(armed) {
   if (ret) ret.classList.toggle('armed', armed);
   if (btn) {
     btn.classList.toggle('armed', armed);
-    if (armed && mode === 'restock' && bulkRestock) {
+    if (armed && currentContext === 'delivery' && bulkRestock) {
       btn.textContent = 'STOP MASOWE';
     } else {
       btn.textContent = armed ? 'CELUJ W KOD…' : 'SKANUJ';
@@ -553,19 +561,17 @@ function setArmed(armed) {
 
 function setMode(m) {
   mode = m;
-  ['pos', 'check', 'restock', 'kb'].forEach(k => document.getElementById('m_' + k).classList.toggle('active', k === m));
-  const chipNames = { pos: 'Do kasy', check: 'Sprawdź', restock: 'Dostawa +', kb: 'Klawiatura' };
+  ['pos', 'check', 'kb'].forEach(k => {
+    const el = document.getElementById('m_' + k);
+    if (el) el.classList.toggle('active', k === m);
+  });
+  const chipNames = { pos: 'Do kasy', check: 'Sprawdź', kb: 'Klawiatura' };
   const chip = document.getElementById('modeChip');
   if (chip) chip.textContent = chipNames[m] || m;
-  document.getElementById('qtyRow').style.display = (m === 'pos' || m === 'restock') ? 'flex' : 'none';
-  if (m !== 'restock' && bulkRestock) {
-    bulkRestock = false;
-  }
-  updateBulkUI();
+  document.getElementById('qtyRow').style.display = (m === 'pos') ? 'flex' : 'none';
   const labels = {
     pos: 'Tryb: dodawanie do kasy',
     check: 'Tryb: sprawdzanie ceny i stanu',
-    restock: 'Tryb: dostawa (+stan na magazyn)',
     kb: 'Tryb: klawiatura PC (wymaga zatwierdzenia)',
   };
   setStatus(labels[m] || 'Gotowy');
@@ -577,13 +583,40 @@ async function pollCart() {
     const r = await fetch('/api/cart', {headers: {'X-Scanner-Pin': scannerPin}});
     if (!r.ok) return;
     const d = await r.json();
+    if (typeof d.cam_timeout_sec === 'number') camTimeoutSec = Math.max(0, d.cam_timeout_sec);
     const cs = document.getElementById('cartSummary');
     if (cs) cs.textContent = `Koszyk: ${d.lines || 0} poz. • ${d.total || '0,00 zł'}`;
     const sb = document.getElementById('serialBanner');
     serialModeActive = Boolean(d.serial_mode);
-    if (serialModeActive) {
+    const ctx = d.scan_context || (serialModeActive ? 'serial' : 'pos');
+    const ctxLbl = d.scan_context_label || (serialModeActive ? `TRYB S/N: zeskanuj numer dla ${d.serial_target || 'produktu'}` : '');
+    if (ctx !== currentContext) {
+      currentContext = ctx;
+      if (ctx !== 'delivery') bulkRestock = false;
+      updateBulkUI();
+      const chip = document.getElementById('modeChip');
+      if (chip) {
+        const ctxChip = { delivery: 'Dostawa +', order: 'Zamówienie', claim: 'Reklamacja', product: 'Produkt', customer_picker: 'Klient', sale_picker: 'Dokument', serial: 'S/N', search: 'Szukaj' };
+        chip.textContent = ctxChip[ctx] || ({ pos: 'Do kasy', check: 'Sprawdź', kb: 'Klawiatura' }[mode] || 'Do kasy');
+      }
+    }
+    if (ctx !== 'pos' && ctxLbl) {
+      const palettes = {
+        serial: ['#0c4a6e', '#e0f2fe', '#38bdf8'],
+        delivery: ['#064e3b', '#d1fae5', '#22c55e'],
+        order: ['#064e3b', '#d1fae5', '#22c55e'],
+        claim: ['#78350f', '#fef3c7', '#f59e0b'],
+        product: ['#3b0764', '#f3e8ff', '#a855f7'],
+        customer_picker: ['#164e63', '#cffafe', '#22d3ee'],
+        sale_picker: ['#1e3a8a', '#dbeafe', '#60a5fa'],
+        search: ['#1e293b', '#e2e8f0', '#38bdf8'],
+      };
+      const pal = palettes[ctx] || palettes.serial;
       sb.style.display = 'block';
-      sb.textContent = `TRYB S/N: zeskanuj numer dla ${d.serial_target || 'produktu'}`;
+      sb.style.background = pal[0];
+      sb.style.color = pal[1];
+      sb.style.borderColor = pal[2];
+      sb.textContent = ctxLbl;
     } else {
       sb.style.display = 'none';
     }
@@ -659,7 +692,25 @@ async function sendToServer(code, kbMode, checkOnly, restockMode=false) {
     scanCounter += 1;
     const scEl = document.getElementById('scanCount');
     if (scEl) scEl.textContent = String(scanCounter);
-    if (data.serial_accepted) {
+    if (data.context_accepted) {
+      beep(true);
+      const ctxNames = { delivery: 'Dostawa +', order: 'Zamówienie', claim: 'Reklamacja', product: 'Produkt EAN', customer_picker: 'Klient', sale_picker: 'Dokument', serial: 'S/N -> kasa', search: 'Szukaj' };
+      const lbl = ctxNames[data.context_kind] || 'Aktywne okno';
+      const disp = data.name || code;
+      const priceTxt = data.price ? ` (${data.price})` : '';
+      setStatus(`${lbl}: ${disp}${priceTxt}`);
+      addHistory(code, `${lbl}${priceTxt}`, 'ok');
+      if (data.context_kind === 'delivery') {
+        undoStack.push({code, name: disp, qty, mode: 'restock'});
+        updateUndoBtn();
+        if (bulkRestock) {
+          bulkCount += 1;
+          bulkQty += qty;
+          updateBulkUI();
+        }
+      }
+      pollCart();
+    } else if (data.serial_accepted) {
       beep(true);
       setStatus('Wpisano numer seryjny: ' + code);
       addHistory(code, 'S/N -> kasa', 'ok');
@@ -701,9 +752,15 @@ async function sendToServer(code, kbMode, checkOnly, restockMode=false) {
         beep(false);
         setStatus('Brak na stanie (0 szt.): ' + data.name, true);
         addHistory(code, 'Brak na stanie', 'warn');
+      } else if (!data.name) {
+        beep(true);
+        setStatus(`Przekazano kod: ${code}`);
+        addHistory(code, 'Wysłano', 'ok');
+        pollCart();
       } else {
         beep(true);
-        setStatus(`Dodano x${qty}: ${data.name} (${data.price})`);
+        const priceTxt = data.price ? ` (${data.price})` : '';
+        setStatus(`Dodano x${qty}: ${data.name}${priceTxt}`);
         addHistory(code, `Dodano x${qty}`, 'ok');
         undoStack.push({code, name: data.name, qty, mode: 'pos'});
         updateUndoBtn();
@@ -792,7 +849,7 @@ function onDecoded(code) {
   const clean = (code || '').trim();
   if (!clean || pendingCode !== null || !triggerArmed) return;
   const now = Date.now();
-  const isBulk = (mode === 'restock' && bulkRestock);
+  const isBulk = (currentContext === 'delivery' && bulkRestock);
   if (isBulk) {
     if (clean === lastCode && now - lastTs < 1400) return;
     if (now - lastTs < 700) return;
@@ -801,9 +858,10 @@ function onDecoded(code) {
   }
   lastCode = clean;
   lastTs = now;
+  resetCamIdleTimer();
   if (!isBulk) {
-    // Po zakończeniu pojedynczego skanu automatycznie wyłączamy kamerę
-    stopScan();
+    // Rozbrajamy skan, ale kamera zostaje włączona ręcznie do wycelowania w kolejny kod
+    setArmed(false);
   }
   handleCode(clean);
 }
@@ -812,17 +870,19 @@ async function pullTrigger() {
   if (!scanning) {
     await startCamera();
     if (!scanning) return;
-    setArmed(true);
-    setStatus((mode === 'restock' && bulkRestock) ? 'Skanowanie masowe aktywne - kieruj na kolejne kody…' : 'Celuj w kod i trzymaj nieruchomo…');
+    // Pierwsze naciśnięcie tylko uruchamia kamerę bez wyzwalania skanu
+    setArmed(false);
+    setStatus('Kamera włączona - wyceluj w kod i naciśnij SKANUJ');
     return;
   }
   if (triggerArmed) {
-    stopScan();
-    setStatus((mode === 'restock' && bulkRestock) ? 'Zatrzymano skanowanie masowe' : 'Anulowano skan - naciśnij SKANUJ');
+    setArmed(false);
+    setStatus((currentContext === 'delivery' && bulkRestock) ? 'Zatrzymano skanowanie masowe (kamera włączona)' : 'Anulowano skan (kamera włączona)');
   } else {
     setArmed(true);
-    setStatus((mode === 'restock' && bulkRestock) ? 'Skanowanie masowe aktywne…' : 'Celuj w kod…');
+    setStatus((currentContext === 'delivery' && bulkRestock) ? 'Skanowanie masowe aktywne - kieruj na kolejne kody…' : 'Skanowanie aktywne - trzymaj kod w celowniku…');
   }
+  resetCamIdleTimer();
 }
 
 async function toggleCamera() {
@@ -855,11 +915,35 @@ function stopScan() {
   const tbtn = document.getElementById('torchBtn');
   if (tbtn) { tbtn.style.background = '#334155'; tbtn.style.color = '#ffffff'; }
   if (scanTimer) { clearInterval(scanTimer); scanTimer = null; }
+  if (camIdleTimer) { clearTimeout(camIdleTimer); camIdleTimer = null; }
   if (zxingReader) { try { zxingReader.reset(); } catch (e) {} zxingReader = null; }
   if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
   document.getElementById('scanBox').style.display = 'none';
   const cbtn = document.getElementById('camToggleBtn');
   if (cbtn) cbtn.textContent = 'Włącz kamerę';
+  const mbtn = document.getElementById('camMainBtn');
+  if (mbtn) { mbtn.textContent = '📷 Włącz kamerę'; mbtn.style.background = '#1e293b'; mbtn.style.borderColor = '#38bdf8'; }
+}
+
+let reticleCanvas = null;
+
+function grabReticleCanvas(video) {
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  if (!vw || !vh) return null;
+  // #scanBox ma proporcje 1:1 (object-fit: cover), a .reticle to wewnętrzne 68% kwadratu
+  const coverSide = Math.min(vw, vh);
+  const cropSide = Math.max(1, Math.round(coverSide * 0.68));
+  const sx = Math.round((vw - cropSide) / 2);
+  const sy = Math.round((vh - cropSide) / 2);
+  if (!reticleCanvas) reticleCanvas = document.createElement('canvas');
+  if (reticleCanvas.width !== cropSide || reticleCanvas.height !== cropSide) {
+    reticleCanvas.width = cropSide;
+    reticleCanvas.height = cropSide;
+  }
+  const ctx = reticleCanvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(video, sx, sy, cropSide, cropSide, 0, 0, cropSide, cropSide);
+  return reticleCanvas;
 }
 
 async function startCamera() {
@@ -867,6 +951,11 @@ async function startCamera() {
   const box = document.getElementById('scanBox');
   const video = document.getElementById('video');
   const cbtn = document.getElementById('camToggleBtn');
+  const mbtn = document.getElementById('camMainBtn');
+  const _setCamOnUi = () => {
+    if (cbtn) cbtn.textContent = 'Wyłącz kamerę';
+    if (mbtn) { mbtn.textContent = '📷 Wyłącz kamerę'; mbtn.style.background = '#065f46'; mbtn.style.borderColor = '#22c55e'; }
+  };
 
   try {
     if ('BarcodeDetector' in window) {
@@ -880,12 +969,15 @@ async function startCamera() {
         const detector = new BarcodeDetector({ formats });
         box.style.display = 'block';
         scanning = true;
-        if (cbtn) cbtn.textContent = 'Wyłącz kamerę';
+        _setCamOnUi();
+        resetCamIdleTimer();
         setStatus('Kamera gotowa - naciśnij SKANUJ');
         scanTimer = setInterval(async () => {
           if (!scanning || !triggerArmed || video.readyState < 2) return;
           try {
-            const codes = await detector.detect(video);
+            const crop = grabReticleCanvas(video);
+            if (!crop) return;
+            const codes = await detector.detect(crop);
             if (codes && codes.length) onDecoded(codes[0].rawValue);
           } catch (e) {}
         }, 120);
@@ -894,16 +986,26 @@ async function startCamera() {
     }
 
     if (typeof ZXing !== 'undefined') {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }
+      });
+      video.srcObject = stream;
+      await video.play();
       box.style.display = 'block';
       scanning = true;
-      if (cbtn) cbtn.textContent = 'Wyłącz kamerę';
+      _setCamOnUi();
+      resetCamIdleTimer();
       zxingReader = new ZXing.BrowserMultiFormatReader();
       setStatus('Kamera gotowa - naciśnij SKANUJ');
-      await zxingReader.decodeFromConstraints(
-        { video: { facingMode: { ideal: 'environment' } } },
-        video,
-        (result, err) => { if (result && triggerArmed) onDecoded(result.getText()); }
-      );
+      scanTimer = setInterval(async () => {
+        if (!scanning || !triggerArmed || video.readyState < 2) return;
+        try {
+          const crop = grabReticleCanvas(video);
+          if (!crop) return;
+          const result = zxingReader.decodeFromCanvas(crop);
+          if (result && result.getText) onDecoded(result.getText());
+        } catch (e) {}
+      }, 150);
       return;
     }
 
@@ -1057,6 +1159,7 @@ def start_keypad_server(on_event, on_lookup=None, get_pin=None, port: int = 8765
                 data = HTML_PAGE.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -1170,12 +1273,27 @@ def start_keypad_server(on_event, on_lookup=None, get_pin=None, port: int = 8765
                 if payload.get("kb_mode"):
                     type_text_windows(val, press_enter=False)
                     return self._json(200, {"ok": True})
-                # Jeśli na PC otwarte jest okno S/N, przekaż skan bezpośrednio jako numer seryjny
+                # Jeśli na PC otwarte jest okno kontekstowe (S/N, Zamówienie, Reklamacja, Produkt, Wybór), przekaż skan bezpośrednio
                 if get_cart_state and not payload.get("check_only") and not payload.get("restock_mode"):
                     st = get_cart_state()
+                    ctx = (st.get("scan_context") if st else "") or ""
                     if st and st.get("serial_mode"):
                         on_event({"type": "serial", "value": val})
-                        return self._json(200, {"ok": True, "found": True, "serial_accepted": True})
+                        return self._json(200, {"ok": True, "found": True, "serial_accepted": True, "kind": "serial", "name": f"S/N {val}", "price": "okno S/N"})
+                    if ctx and ctx != "pos":
+                        info = on_lookup(val) if on_lookup else None
+                        disp_name = (info.get("name") if info and info.get("name") else val)
+                        disp_price = (info.get("price") if info and info.get("price") else "")
+                        on_event({"type": "context_scan", "value": val, "qty": payload.get("qty", 1)})
+                        return self._json(200, {
+                            "ok": True,
+                            "found": True,
+                            "context_accepted": True,
+                            "context_kind": ctx,
+                            "kind": (info.get("kind") if info and info.get("kind") else ctx),
+                            "name": disp_name,
+                            "price": disp_price,
+                        })
                 # Rozpoznawanie kodu paragonu / faktury
                 if val.upper().startswith(("PAR/", "FV/")) and not payload.get("check_only"):
                     on_event({"type": "receipt", "value": val.upper()})
