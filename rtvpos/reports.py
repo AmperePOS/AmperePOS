@@ -218,17 +218,18 @@ def build_report_html(db: DB, kind: str) -> str:
 <style>
   @page {{ size: A4; margin: 12mm; }}
   * {{ box-sizing: border-box; border-radius: 0; }}
-  body {{ font-family: Arial, sans-serif; color: #000; background: #fff; margin: 0; padding: 0; font-size: 11px; line-height: 1.35; }}
-  .head {{ border-bottom: 2px solid #000; padding-bottom: 6px; margin-bottom: 12px; }}
-  h1 {{ margin: 0 0 2px; font-size: 18px; font-weight: 700; color: #000; }}
-  h2 {{ margin: 14px 0 4px; font-size: 11px; font-weight: 700; text-transform: uppercase; border-bottom: 1.5px solid #000; padding-bottom: 2px; color: #000; }}
-  .meta {{ font-size: 11px; color: #000; }}
-  table {{ width: 100%; border-collapse: collapse; margin-bottom: 10px; }}
-  th, td {{ border-bottom: 1px solid #999; padding: 5px 6px; text-align: left; font-size: 11px; color: #000; }}
-  th {{ border-top: 1px solid #000; border-bottom: 1.5px solid #000; font-weight: 700; background: none; }}
+  body {{ font-family: Arial, sans-serif; color: #000; background: #fff; margin: 0; padding: 0; font-size: 11px; line-height: 1.4; }}
+  .head {{ padding-bottom: 4px; margin-bottom: 14px; }}
+  h1 {{ margin: 0 0 3px; font-size: 18px; font-weight: 700; color: #000; }}
+  h2 {{ margin: 16px 0 5px; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #000; }}
+  .meta {{ font-size: 11px; color: #222; }}
+  table {{ width: 100%; border-collapse: collapse; margin-bottom: 12px; border: 1px solid #000; }}
+  th, td {{ border-bottom: 1px solid #ccc; padding: 6px 8px; text-align: left; font-size: 11px; color: #000; }}
+  th {{ border-bottom: 1px solid #000; font-weight: 700; background: #f3f3f3; }}
+  tr:last-child td {{ border-bottom: none; }}
   .r {{ text-align: right; }}
-  .muted {{ color: #000; font-style: italic; }}
-  .foot {{ margin-top: 18px; font-size: 10px; color: #000; border-top: 1px solid #999; padding-top: 6px; }}
+  .muted {{ color: #333; font-style: italic; }}
+  .foot {{ margin-top: 22px; font-size: 9.5px; color: #444; }}
 </style>
 </head>
 <body>

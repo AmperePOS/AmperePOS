@@ -59,6 +59,22 @@ def cleanup_print_cache(max_age_days: int = 30) -> int:
     return removed
 
 
+def clear_print_cache() -> tuple[int, int]:
+    """Usuwa wszystkie pliki z cache wydruku. Zwraca (liczba_plików, zwolnione_bajty)."""
+    removed = 0
+    freed = 0
+    d = print_cache_dir()
+    for p in list(d.iterdir()):
+        try:
+            if p.is_file():
+                freed += p.stat().st_size
+                p.unlink(missing_ok=True)
+                removed += 1
+        except Exception:
+            continue
+    return removed, freed
+
+
 def inject_autoprint(html: str, enabled: bool = True) -> str:
     """Wstawia pasek drukowania i automatyczne wywołanie window.print() (do PDF/drukarki)."""
     if not enabled or "no-print" in html:

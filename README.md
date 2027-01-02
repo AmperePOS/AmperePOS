@@ -1,6 +1,8 @@
 # AmperePOS
 
-System kasowy POS (PySide6 / Qt 6 + SQLite) dla sklepów RTV.
+Aplikacja kasowa POS dla pasjonatów sprzętu i sklepów RTV.
+
+> **Uwaga:** Projekt ma charakter hobbystyczny i edukacyjny. Nie jest to certyfikowany system fiskalny ani księgowy i nie zastępuje urządzeń z homologacją ani oprogramowania spełniającego wymogi prawne.
 
 ## Główne funkcje
 - Sprzedaż kasowa z koszykiem, rabatami (pozycji i całości), kuponami, punktami lojalnościowymi oraz płatnościami mieszanymi.

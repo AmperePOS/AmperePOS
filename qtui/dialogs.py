@@ -2886,8 +2886,13 @@ class ParkedCartsDialog(QDialog):
             it_tot.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             self.tbl.setItem(r, 5, it_tot)
 
+        if self.tbl.rowCount() > 0:
+            self.tbl.selectRow(0)
+
     def _sel_id(self) -> int | None:
         r = self.tbl.currentRow()
+        if r < 0 and self.tbl.rowCount() > 0:
+            r = 0
         if r < 0:
             return None
         it = self.tbl.item(r, 0)
@@ -2895,9 +2900,11 @@ class ParkedCartsDialog(QDialog):
 
     def _restore(self):
         pid = self._sel_id()
-        if pid is not None:
-            self.restore_id = pid
-            self.accept()
+        if pid is None:
+            QMessageBox.information(self, "Odłożone koszyki", "Brak odłożonych koszyków do przywrócenia.")
+            return
+        self.restore_id = pid
+        self.accept()
 
     def _delete(self):
         pid = self._sel_id()
@@ -3075,12 +3082,13 @@ class FirstRunWizard(QDialog):
 
         ap = self.w_admin_pin.text().strip()
         cp = self.w_cashier_pin.text().strip()
+        from rtvpos.db import hash_pin
         if ap:
             self.db.set_setting("admin_pin", ap)
-            self.db.c.execute("UPDATE employees SET pin=? WHERE UPPER(login)='ADMIN'", (ap,))
+            self.db.c.execute("UPDATE employees SET pin=? WHERE UPPER(login)='ADMIN'", (hash_pin(ap),))
         if cp:
             self.db.set_setting("cashier_pin", cp)
-            self.db.c.execute("UPDATE employees SET pin=? WHERE UPPER(login)='KASA1'", (cp,))
+            self.db.c.execute("UPDATE employees SET pin=? WHERE UPPER(login)='KASA1'", (hash_pin(cp),))
         if self.w_demo_cb.isChecked():
             self.db.seed_demo()
             self.loaded_demo = True
@@ -3235,3 +3243,238 @@ class DeliveryDialog(QDialog):
 
     def _undo_btn(self):
         self.undo_last()
+
+
+class StockMovementsDialog(QDialog):
+    """Historia ruchów magazynowych (PZ, korekty, dostawy skanerem, import CSV)."""
+
+    def __init__(self, parent, db: DB, product_id: int | None = None):
+        super().__init__(parent)
+        self.db = db
+        self.product_id = product_id
+        self.setWindowTitle("Historia ruchów magazynowych")
+        self.setWindowIcon(module_icon("products"))
+        self.resize(820, 480)
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(8)
+        top = QHBoxLayout()
+        self.flt_cb = QComboBox()
+        self.flt_cb.addItem("Wszystkie produkty", None)
+        for p in self.db.search_products(""):
+            self.flt_cb.addItem(f"{p['name']} (stan: {p['stock']})", int(p["id"]))
+        if product_id is not None:
+            idx = self.flt_cb.findData(int(product_id))
+            if idx >= 0:
+                self.flt_cb.setCurrentIndex(idx)
+        self.flt_cb.currentIndexChanged.connect(self.refresh)
+        top.addWidget(QLabel("Filtr:"))
+        top.addWidget(self.flt_cb, 1)
+        lay.addLayout(top)
+
+        self.tbl = QTableWidget(0, 6)
+        self.tbl.setHorizontalHeaderLabels(["Data", "Produkt", "Zmiana", "Stan po", "Powód / dokument", "Użytkownik"])
+        self.tbl.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tbl.setSelectionBehavior(QTableWidget.SelectRows)
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        self.tbl.horizontalHeader().setStretchLastSection(True)
+        self.tbl.setColumnWidth(0, 140)
+        self.tbl.setColumnWidth(1, 220)
+        self.tbl.setColumnWidth(2, 75)
+        self.tbl.setColumnWidth(3, 75)
+        lay.addWidget(self.tbl, 1)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        cl = QPushButton("Zamknij (Esc)")
+        cl.clicked.connect(self.accept)
+        btns.addWidget(cl)
+        lay.addLayout(btns)
+        self.refresh()
+
+    def refresh(self):
+        pid = self.flt_cb.currentData()
+        self.tbl.setRowCount(0)
+        for r in self.db.stock_movements_list(product_id=pid, limit=300):
+            row = self.tbl.rowCount()
+            self.tbl.insertRow(row)
+            d = int(r["delta"] or 0)
+            self.tbl.setItem(row, 0, QTableWidgetItem(str(r["ts"] or "").replace("T", " ")))
+            self.tbl.setItem(row, 1, QTableWidgetItem(str(r["product_name"] or "")))
+            it_d = QTableWidgetItem(f"+{d}" if d > 0 else str(d))
+            it_d.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.tbl.setItem(row, 2, it_d)
+            it_s = QTableWidgetItem(str(r["new_stock"]))
+            it_s.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.tbl.setItem(row, 3, it_s)
+            self.tbl.setItem(row, 4, QTableWidgetItem(str(r["reason"] or "-")))
+            self.tbl.setItem(row, 5, QTableWidgetItem(str(r["actor"] or "-")))
+
+
+class PzDialog(QDialog):
+    """Kreator dokumentu przyjęcia zewnętrznego (PZ) z historią i wydrukiem A4."""
+
+    def __init__(self, parent, db: DB, actor: str = ""):
+        super().__init__(parent)
+        self.db = db
+        self.actor = actor
+        self.pz_items_list: list[dict] = []
+        self.saved_pz_id: int | None = None
+        self.setWindowTitle("Dokument przyjęcia zewnętrznego (PZ)")
+        self.setWindowIcon(module_icon("products"))
+        self.resize(820, 560)
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(8)
+
+        form = QFormLayout()
+        self.supplier_ed = QLineEdit()
+        self.supplier_ed.setPlaceholderText("np. Hurtownia RTV Sp. z o.o.")
+        self.inv_ref_ed = QLineEdit()
+        self.inv_ref_ed.setPlaceholderText("np. FZ/2026/123 (opcjonalnie)")
+        self.note_ed = QLineEdit()
+        self.note_ed.setPlaceholderText("Uwagi do dostawy (opcjonalnie)")
+        form.addRow("Dostawca:", self.supplier_ed)
+        form.addRow("Nr faktury dostawcy:", self.inv_ref_ed)
+        form.addRow("Uwagi:", self.note_ed)
+        lay.addLayout(form)
+
+        add_row = QHBoxLayout()
+        self.prod_cb = QComboBox()
+        for p in self.db.search_products(""):
+            self.prod_cb.addItem(f"{p['name']} [stan: {p['stock']}]", dict(p))
+        self.qty_sp = QSpinBox()
+        self.qty_sp.setRange(1, 9999)
+        self.qty_sp.setValue(1)
+        self.qty_sp.setFixedWidth(74)
+        self.cost_ed = QLineEdit("0,00")
+        self.cost_ed.setFixedWidth(96)
+        self.cost_ed.setPlaceholderText("Cena zakupu")
+        add_b = QPushButton("+ Dodaj pozycję")
+        add_b.setObjectName("primary")
+        add_b.clicked.connect(self._add_line)
+        add_row.addWidget(self.prod_cb, 1)
+        add_row.addWidget(QLabel("Il.:"))
+        add_row.addWidget(self.qty_sp)
+        add_row.addWidget(QLabel("Cena zak.:"))
+        add_row.addWidget(self.cost_ed)
+        add_row.addWidget(add_b)
+        lay.addLayout(add_row)
+
+        self.tbl = QTableWidget(0, 4)
+        self.tbl.setHorizontalHeaderLabels(["Produkt", "Ilość", "Cena zakupu", "Wartość"])
+        self.tbl.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tbl.setSelectionBehavior(QTableWidget.SelectRows)
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        self.tbl.horizontalHeader().setStretchLastSection(True)
+        self.tbl.setColumnWidth(0, 380)
+        lay.addWidget(self.tbl, 1)
+
+        self.tot_lbl = QLabel("Razem wartość PZ: 0,00 zł")
+        self.tot_lbl.setStyleSheet("font-size:14px;font-weight:800;")
+        lay.addWidget(self.tot_lbl)
+
+        self.print_cb = QCheckBox("Otwórz dokument PZ do druku / PDF po zapisaniu")
+        self.print_cb.setChecked(True)
+        lay.addWidget(self.print_cb)
+
+        self.err_lbl = QLabel("")
+        self.err_lbl.setObjectName("danger")
+        lay.addWidget(self.err_lbl)
+
+        btns = QHBoxLayout()
+        rm_b = QPushButton("Usuń poz.")
+        rm_b.clicked.connect(self._rm_line)
+        hist_b = QPushButton("Drukuj ostatnie PZ")
+        hist_b.clicked.connect(self._print_last_pz)
+        btns.addWidget(rm_b)
+        btns.addWidget(hist_b)
+        btns.addStretch()
+        ok_b = QPushButton("Zapisz PZ i przyjmij na stan")
+        ok_b.setObjectName("success")
+        ok_b.clicked.connect(self._save)
+        ca_b = QPushButton("Anuluj (Esc)")
+        ca_b.clicked.connect(self.reject)
+        btns.addWidget(ok_b)
+        btns.addWidget(ca_b)
+        lay.addLayout(btns)
+
+    def _add_line(self):
+        p = self.prod_cb.currentData()
+        if not p:
+            return
+        try:
+            cost = parse_money(self.cost_ed.text().strip() or "0")
+        except Exception:
+            self.err_lbl.setText("Podaj poprawną cenę zakupu (np. 120,00).")
+            return
+        self.err_lbl.setText("")
+        qty = self.qty_sp.value()
+        for it in self.pz_items_list:
+            if it["product_id"] == p["id"] and it["unit_cost"] == cost:
+                it["qty"] += qty
+                break
+        else:
+            self.pz_items_list.append({
+                "product_id": p["id"],
+                "product_name": p["name"],
+                "qty": qty,
+                "unit_cost": cost,
+            })
+        self._refresh()
+
+    def _rm_line(self):
+        r = self.tbl.currentRow()
+        if 0 <= r < len(self.pz_items_list):
+            del self.pz_items_list[r]
+            self._refresh()
+
+    def _refresh(self):
+        self.tbl.setRowCount(0)
+        total = 0
+        for it in self.pz_items_list:
+            r = self.tbl.rowCount()
+            self.tbl.insertRow(r)
+            lc = it["qty"] * it["unit_cost"]
+            total += lc
+            self.tbl.setItem(r, 0, QTableWidgetItem(it["product_name"]))
+            iq = QTableWidgetItem(str(it["qty"]))
+            iq.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.tbl.setItem(r, 1, iq)
+            iu = QTableWidgetItem(fmt(it["unit_cost"]))
+            iu.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.tbl.setItem(r, 2, iu)
+            il = QTableWidgetItem(fmt(lc))
+            il.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.tbl.setItem(r, 3, il)
+        self.tot_lbl.setText(f"Razem wartość PZ: {fmt(total)}")
+
+    def _print_last_pz(self):
+        rows = self.db.pz_list(1)
+        if not rows:
+            QMessageBox.information(self, "Dokumenty PZ", "Nie wystawiono jeszcze żadnego dokumentu PZ.")
+            return
+        from rtvpos.shelf_labels import open_pz_print
+        open_pz_print(self.db, int(rows[0]["id"]))
+
+    def _save(self):
+        if not self.pz_items_list:
+            self.err_lbl.setText("Dodaj co najmniej jedną pozycję do dokumentu PZ.")
+            return
+        try:
+            pz_id = self.db.create_pz(
+                self.supplier_ed.text(),
+                self.inv_ref_ed.text(),
+                self.pz_items_list,
+                actor=self.actor,
+                note=self.note_ed.text(),
+            )
+            self.saved_pz_id = pz_id
+            if self.print_cb.isChecked():
+                from rtvpos.shelf_labels import open_pz_print
+                open_pz_print(self.db, pz_id)
+            self.accept()
+        except Exception as e:
+            self.err_lbl.setText(str(e))

@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.2.0-beta.1"
+  #define AppVersion "0.3.0-beta.1"
 #endif
 
 #define AppName "AmperePOS"
@@ -39,9 +39,12 @@ Source: "..\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\amperepos.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\amperepos.ico"
-Name: "{group}\Odinstaluj {#AppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\amperepos.ico"; Tasks: desktopicon
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\amperepos.ico"; Comment: "AmperePOS - aplikacja kasowa dla sklepów RTV"; AppUserModelID: "AmperePOS.POS.Main"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\amperepos.ico"; AppUserModelID: "AmperePOS.POS.Main"; Tasks: desktopicon
 
 [Run]
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""AmperePOS Scanner"" dir=in action=allow protocol=TCP localport=8765-8780 profile=any"; Flags: runhidden; StatusMsg: "Konfiguracja zapory dla skanera lokalnego..."; Check: IsAdminInstallMode
 Filename: "{app}\{#AppExeName}"; Description: "Uruchom {#AppName}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""AmperePOS Scanner"""; Flags: runhidden; RunOnceId: "RemoveAmpereFirewall"; Check: IsAdminInstallMode

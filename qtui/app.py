@@ -23,17 +23,18 @@ from rtvpos.config import APP_VERSION, user_data_dir
 from rtvpos.db import DB
 from rtvpos.keypad import local_ip, public_ca_path, start_keypad_server
 from rtvpos.pricing import POINT_VALUE, Cart, Discount, fmt, parse_discount
-from rtvpos.print_helper import cleanup_print_cache, open_for_print
+from rtvpos.print_helper import cleanup_print_cache, clear_print_cache, open_for_print
 from rtvpos.protocols import save_claim_protocol_dialog, save_return_protocol_dialog
 from rtvpos.reports import PERIODS, save_report_dialog
+from rtvpos.shelf_labels import open_shelf_labels_print
 from rtvpos.terminal import TerminalState
 from .customer_display import CustomerDisplayWindow
 from .dialogs import (
     CashOpDialog, ClaimDialog, CorrectionWizardDialog, CustomerFormDialog, CustomerPickerDialog,
     DeliveryDialog, DiscountDialog, EmployeeFormDialog, FirstRunWizard, InvoiceWizardDialog, LoginDialog, OrderDialog,
-    ParkedCartsDialog, PayDialog, PointsCalcDialog, ProductFormDialog, PromoFormDialog,
+    ParkedCartsDialog, PayDialog, PointsCalcDialog, ProductFormDialog, PromoFormDialog, PzDialog,
     ReceiptEmulatorDialog, ReturnDialog, SalePickerDialog, SalePreviewDialog, SaleSummaryDialog,
-    SerialNumbersDialog, ShiftDialog, _seg_group,
+    SerialNumbersDialog, ShiftDialog, StockMovementsDialog, _seg_group,
 )
 from .icons import apply_qt_window_id, install_linux_desktop_entry, module_icon
 from .theme import build_palette, get_stylesheet, order_status_bg
@@ -1421,7 +1422,6 @@ class AmperePOSApp(QMainWindow):
             self.parked_btn.setText(f"Odłożone ({n})")
 
     def _serialize_cart(self) -> str:
-        from rtvpos.pricing import CartLine
         lines = []
         for l in self.cart.lines:
             lines.append({
@@ -1453,7 +1453,21 @@ class AmperePOSApp(QMainWindow):
         new_cart.points_used = int(data.get("points_used", 0))
         self.cart = new_cart
         self.active_promo = data.get("active_promo")
-        self._pending_order_settlements = list(data.get("pending_order_settlements") or [])
+        raw_pending = list(data.get("pending_order_settlements") or [])
+        fixed_pending = []
+        for s in raw_pending:
+            fixed_items = {}
+            for k, v in (s.get("items") or {}).items():
+                try:
+                    fixed_items[int(k)] = int(v)
+                except (TypeError, ValueError):
+                    continue
+            fixed_pending.append({
+                "order_id": s.get("order_id"),
+                "prev_status": s.get("prev_status"),
+                "items": fixed_items,
+            })
+        self._pending_order_settlements = fixed_pending
         self.customer = self.db.c.execute("SELECT * FROM customers WHERE id=?", (customer_id,)).fetchone() if customer_id else None
         self._redraw_cart()
 
@@ -1689,10 +1703,12 @@ class AmperePOSApp(QMainWindow):
             ("Dodaj", self._add_product, "success"),
             ("Edytuj", self._edit_product, "primary"),
             ("Przyjęcie dostawy", self._open_delivery_mode, "accentBtn"),
+            ("Przyjęcie PZ", self._open_pz_dialog, ""),
+            ("Ruchy mag.", self._open_stock_movements, ""),
+            ("Import CSV", self._import_products_csv, ""),
             ("Duplikuj", self._duplicate_product, ""),
             ("Korekta stanu", self._adjust_stock, ""),
             ("Usuń", self._del_product, "danger"),
-            ("Etykiety DataMatrix (A4)", self._export_labels, ""),
         ]:
             b = QPushButton(txt)
             if obj:
@@ -1700,6 +1716,15 @@ class AmperePOSApp(QMainWindow):
             b.clicked.connect(fn)
             top.addWidget(b)
         lay.addLayout(top)
+        sub_bar = QHBoxLayout()
+        lbl_dm = QPushButton("Etykiety DataMatrix (A4)")
+        lbl_dm.clicked.connect(self._export_labels)
+        lbl_sh = QPushButton("Etykiety cenowe na półkę (A4)")
+        lbl_sh.clicked.connect(self._export_shelf_labels)
+        sub_bar.addWidget(lbl_dm)
+        sub_bar.addWidget(lbl_sh)
+        sub_bar.addStretch()
+        lay.addLayout(sub_bar)
         self.p_tbl = QTableWidget()
         _setup_table(self.p_tbl, ["ID", "Nazwa", "Kategoria", "EAN / SKU", "Cena", "VAT%", "Stan", "Min", "Gwar.", "S/N"], stretch_col=1)
         self.p_tbl.doubleClicked.connect(self._edit_product)
@@ -1779,6 +1804,47 @@ class AmperePOSApp(QMainWindow):
             on_stock_change=lambda: (self.load_products(), self._refresh_home()),
         )
         self._open_win_modal(dlg, on_finish=lambda: (self.load_products(), self.load_audit(), self._refresh_home()))
+
+    def _open_pz_dialog(self):
+        pw = self.module_wins["products"]
+        if not self._require_manager(pw):
+            return
+        actor = self.current_employee["name"] if self.current_employee else self.role
+        dlg = PzDialog(pw, self.db, actor=actor)
+        self._open_win_modal(dlg, on_accept=lambda: (self.load_products(), self.load_audit(), self._refresh_home()))
+
+    def _open_stock_movements(self):
+        pw = self.module_wins["products"]
+        pid = _row_id(self.p_tbl)
+        dlg = StockMovementsDialog(pw, self.db, product_id=pid)
+        self._open_win_modal(dlg)
+
+    def _import_products_csv(self):
+        pw = self.module_wins["products"]
+        if not self._require_manager(pw):
+            return
+        path, _ = QFileDialog.getOpenFileName(pw, "Import produktów z CSV", "", "CSV (*.csv);;Wszystkie pliki (*.*)")
+        if not path:
+            return
+        actor = self.current_employee["name"] if self.current_employee else self.role
+        try:
+            added, updated, skipped = self.db.import_products_csv(path, actor=actor)
+            self.load_products()
+            self.load_audit()
+            self._refresh_home()
+            QMessageBox.information(
+                pw,
+                "Import CSV zakończony",
+                f"Dodano: {added}\nZaktualizowano: {updated}\nPominięto: {skipped}",
+            )
+        except Exception as e:
+            QMessageBox.critical(pw, "Błąd importu CSV", str(e))
+
+    def _export_shelf_labels(self):
+        rows = self.db.search_products(self.p_search.text())
+        if not rows:
+            return
+        open_shelf_labels_print(rows)
 
     def _edit_product(self):
         if not self._require_manager(self.module_wins["products"]):
@@ -2895,9 +2961,12 @@ class AmperePOSApp(QMainWindow):
         b3.clicked.connect(lambda: self._reset_db(True))
         b_wiz = QPushButton("Kreator konfiguracji…")
         b_wiz.clicked.connect(self._rerun_setup_wizard)
+        b_pc = QPushButton("Wyczyść cache wydruku")
+        b_pc.clicked.connect(self._clear_print_cache)
         br2.addWidget(b2)
         br2.addWidget(b3)
         br2.addWidget(b_wiz)
+        br2.addWidget(b_pc)
         br2.addStretch()
         bk.addLayout(br2)
         bk.addStretch()
@@ -3140,6 +3209,16 @@ class AmperePOSApp(QMainWindow):
             )
         except Exception as e:
             QMessageBox.critical(sw, "Błąd przywracania", str(e))
+
+    def _clear_print_cache(self):
+        sw = self.module_wins["settings"]
+        cnt, freed = clear_print_cache()
+        kb = freed / 1024.0
+        QMessageBox.information(
+            sw,
+            "Cache wydruku",
+            f"Usunięto plików: {cnt}\nZwolnione miejsce: {kb:.1f} KB",
+        )
 
     def _rerun_setup_wizard(self):
         sw = self.module_wins["settings"]

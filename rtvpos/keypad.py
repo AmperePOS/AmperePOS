@@ -37,15 +37,36 @@ def public_ca_path() -> Path:
     return ca_cert_path
 
 
-def local_ip() -> str:
+def list_local_ips() -> list[str]:
+    """Zwraca listę wszystkich lokalnych adresów IPv4 (główny LAN na początku)."""
+    found: list[str] = []
+    # 1. Domyślna trasa wyjściowa (działa także w sieci LAN bez internetu)
+    for probe in ("8.8.8.8", "10.255.255.255"):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(0.3)
+            s.connect((probe, 80))
+            ip = s.getsockname()[0]
+            s.close()
+            if ip and not ip.startswith(("127.", "169.254.")) and ip not in found:
+                found.append(ip)
+        except Exception:
+            pass
+    # 2. Pozostałe interfejsy (Ethernet, Wi-Fi itp.)
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
+        for res in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = res[4][0]
+            if ip and not ip.startswith(("127.", "169.254.")) and ip not in found:
+                found.append(ip)
     except Exception:
-        return "127.0.0.1"
+        pass
+    # VirtualBox Host-Only (192.168.56.x) zawsze na koniec, żeby nie nadpisywał prawdziwego LAN
+    found.sort(key=lambda a: (a.startswith("192.168.56."), a.startswith("172.17."), a.startswith("172.18.")))
+    return found or ["127.0.0.1"]
+
+
+def local_ip() -> str:
+    return list_local_ips()[0]
 
 
 def type_text_windows(text: str, press_enter: bool = False):
@@ -151,7 +172,11 @@ def ensure_cert(ip: str, force_regen: bool = False) -> tuple[Path, Path] | None:
             )
             ca_cert_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
 
-        # 2. Sprawdź, czy istniejący certyfikat serwera jest podpisany przez nasze CA, ważny i zawiera bieżące IP
+        # 2. Sprawdź, czy istniejący certyfikat serwera jest podpisany przez nasze CA, ważny i zawiera wszystkie bieżące IP LAN
+        all_ips = list_local_ips()
+        if ip and ip not in all_ips:
+            all_ips.insert(0, ip)
+        required_ips = {a for a in all_ips if a != "127.0.0.1"} | {ip}
         need_new_srv = force_regen
         if not need_new_srv and cert_path.exists() and key_path.exists():
             try:
@@ -163,7 +188,7 @@ def ensure_cert(ip: str, force_regen: bool = False) -> tuple[Path, Path] | None:
                     if hasattr(old_cert, "not_valid_after_utc")
                     else old_cert.not_valid_after.replace(tzinfo=timezone.utc)
                 )
-                if old_cert.issuer == ca_cert.subject and ip in ips and valid_until > (now + timedelta(days=7)):
+                if old_cert.issuer == ca_cert.subject and required_ips.issubset(ips) and valid_until > (now + timedelta(days=7)):
                     need_new_srv = False
                 else:
                     need_new_srv = True
@@ -178,12 +203,15 @@ def ensure_cert(ip: str, force_regen: bool = False) -> tuple[Path, Path] | None:
             san = [x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
             if hostname and hostname.lower() != "localhost":
                 san.append(x509.DNSName(hostname))
-            try:
-                ip_obj = ipaddress.ip_address(ip)
-                if ip != "127.0.0.1":
-                    san.append(x509.IPAddress(ip_obj))
-            except ValueError:
-                pass
+            seen_ips = {"127.0.0.1"}
+            for cand_ip in all_ips:
+                if cand_ip in seen_ips:
+                    continue
+                try:
+                    san.append(x509.IPAddress(ipaddress.ip_address(cand_ip)))
+                    seen_ips.add(cand_ip)
+                except ValueError:
+                    pass
             srv_cert = (
                 x509.CertificateBuilder()
                 .subject_name(srv_name)
@@ -1317,15 +1345,15 @@ def start_keypad_server(on_event, on_lookup=None, get_pin=None, port: int = 8765
                 return self._json(200, terminal.handle_action(action, payload))
             self._json(404, {"error": "not found"})
 
-    class _StrictServer(ThreadingHTTPServer):
-        allow_reuse_address = False
+    class _LanServer(ThreadingHTTPServer):
+        allow_reuse_address = True
 
     ip = local_ip()
     srv = None
     chosen_port = port
     for candidate in range(port, port + 15):
         try:
-            srv = _StrictServer(("0.0.0.0", candidate), Handler)
+            srv = _LanServer(("0.0.0.0", candidate), Handler)
             chosen_port = candidate
             break
         except OSError:
@@ -1335,11 +1363,14 @@ def start_keypad_server(on_event, on_lookup=None, get_pin=None, port: int = 8765
     certs = ensure_cert(ip, force_regen=force_regen_cert)
     scheme = "http"
     if certs:
-        cert_path, key_path = certs
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
-        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
-        scheme = "https"
+        try:
+            cert_path, key_path = certs
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+            srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+            scheme = "https"
+        except Exception:
+            scheme = "http"
     url = f"{scheme}://{ip}:{chosen_port}"
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()

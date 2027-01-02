@@ -111,22 +111,24 @@ def build_invoice_html(db: DB, sale_id: int, buyer: dict | None = None) -> str:
 <style>
   @page {{ size: A4; margin: 12mm; }}
   * {{ box-sizing: border-box; border-radius: 0; }}
-  body {{ font-family: Arial, sans-serif; color: #000; background: #fff; margin: 0; padding: 0; font-size: 11px; line-height: 1.35; }}
-  .head {{ display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #000; padding-bottom: 6px; margin-bottom: 12px; }}
+  body {{ font-family: Arial, sans-serif; color: #000; background: #fff; margin: 0; padding: 0; font-size: 11px; line-height: 1.4; }}
+  @media screen {{ body {{ padding: 12mm; max-width: 210mm; margin: 0 auto; }} }}
+  .head {{ display: flex; justify-content: space-between; align-items: flex-start; padding-bottom: 6px; margin-bottom: 14px; }}
   .head-qr {{ text-align: center; }}
   .head-qr div {{ font-size: 7pt; font-family: monospace; margin-top: 2px; }}
-  h1 {{ margin: 0 0 2px; font-size: 18px; font-weight: 700; color: #000; }}
-  h2 {{ margin: 14px 0 4px; font-size: 11px; font-weight: 700; text-transform: uppercase; border-bottom: 1.5px solid #000; padding-bottom: 2px; color: #000; }}
-  .meta {{ font-size: 11px; color: #000; }}
-  .parties {{ display: flex; gap: 18px; margin-bottom: 14px; border-bottom: 1px solid #000; padding-bottom: 10px; }}
-  .party {{ flex: 1; padding: 0; margin: 0; }}
-  .party h3 {{ margin: 0 0 4px; font-size: 10px; font-weight: 700; text-transform: uppercase; border-bottom: 1px solid #000; padding-bottom: 2px; color: #000; }}
-  table {{ width: 100%; border-collapse: collapse; margin-bottom: 12px; }}
-  th, td {{ border-bottom: 1px solid #999; padding: 5px 6px; text-align: left; font-size: 11px; vertical-align: top; color: #000; }}
-  th {{ border-top: 1px solid #000; border-bottom: 1.5px solid #000; font-weight: 700; background: none; }}
+  h1 {{ margin: 0 0 3px; font-size: 18px; font-weight: 700; color: #000; }}
+  h2 {{ margin: 16px 0 5px; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #000; }}
+  .meta {{ font-size: 11px; color: #222; }}
+  .parties {{ display: flex; gap: 14px; margin-bottom: 16px; }}
+  .party {{ flex: 1; border: 1px solid #000; padding: 9px 12px; margin: 0; }}
+  .party h3 {{ margin: 0 0 5px; font-size: 10px; font-weight: 700; text-transform: uppercase; color: #000; }}
+  table {{ width: 100%; border-collapse: collapse; margin-bottom: 12px; border: 1px solid #000; }}
+  th, td {{ border-bottom: 1px solid #ccc; padding: 6px 8px; text-align: left; font-size: 11px; vertical-align: top; color: #000; }}
+  th {{ border-bottom: 1px solid #000; font-weight: 700; background: #f3f3f3; }}
+  tr:last-child td {{ border-bottom: none; }}
   .r {{ text-align: right; }}
-  .total {{ font-size: 15px; font-weight: 700; text-align: right; color: #000; border-top: 2px solid #000; padding-top: 6px; margin-top: 8px; }}
-  .foot {{ margin-top: 18px; font-size: 10px; color: #000; border-top: 1px solid #999; padding-top: 6px; }}
+  .total {{ font-size: 15px; font-weight: 700; text-align: right; color: #000; padding-top: 6px; margin-top: 6px; }}
+  .foot {{ margin-top: 22px; font-size: 9.5px; color: #444; }}
 </style>
 </head>
 <body>
@@ -167,7 +169,7 @@ def build_invoice_html(db: DB, sale_id: int, buyer: dict | None = None) -> str:
     <tbody>{vat_rows}</tbody>
   </table>
   <div class="total">Do zapłaty: {fmt(sale['total'])}</div>
-  <div class="foot">Dokument wygenerowany przez RTV POS (niefiskalny, wzór do druku).</div>
+  <div class="foot">Dokument wygenerowany przez AmperePOS (niefiskalny, wzór do druku).</div>
 </body>
 </html>
 """
@@ -284,22 +286,24 @@ def build_correction_html(
 <style>
   @page {{ size: A4; margin: 12mm; }}
   * {{ box-sizing: border-box; border-radius: 0; }}
-  body {{ font-family: Arial, sans-serif; color: #000; background: #fff; margin: 0; padding: 0; font-size: 11px; line-height: 1.35; }}
-  .head {{ border-bottom: 2px solid #000; padding-bottom: 6px; margin-bottom: 10px; }}
-  h1 {{ margin: 0 0 2px; font-size: 18px; font-weight: 700; color: #000; }}
-  h2 {{ margin: 14px 0 4px; font-size: 11px; font-weight: 700; text-transform: uppercase; border-bottom: 1.5px solid #000; padding-bottom: 2px; color: #000; }}
-  .meta {{ font-size: 11px; color: #000; }}
-  .reason {{ border-bottom: 1px solid #000; padding: 6px 0; margin-bottom: 10px; font-size: 11px; color: #000; }}
-  .parties {{ display: flex; gap: 18px; margin-bottom: 12px; border-bottom: 1px solid #000; padding-bottom: 10px; }}
-  .party {{ flex: 1; padding: 0; margin: 0; }}
-  .party h3 {{ margin: 0 0 4px; font-size: 10px; font-weight: 700; text-transform: uppercase; border-bottom: 1px solid #000; padding-bottom: 2px; color: #000; }}
-  table {{ width: 100%; border-collapse: collapse; margin-bottom: 12px; }}
-  th, td {{ border-bottom: 1px solid #999; padding: 5px 6px; text-align: left; font-size: 11px; vertical-align: top; color: #000; }}
-  th {{ border-top: 1px solid #000; border-bottom: 1.5px solid #000; font-weight: 700; background: none; }}
-  tr.sum td {{ border-top: 1.5px solid #000; border-bottom: 1.5px solid #000; font-weight: 700; }}
+  body {{ font-family: Arial, sans-serif; color: #000; background: #fff; margin: 0; padding: 0; font-size: 11px; line-height: 1.4; }}
+  @media screen {{ body {{ padding: 12mm; max-width: 210mm; margin: 0 auto; }} }}
+  .head {{ padding-bottom: 4px; margin-bottom: 10px; }}
+  h1 {{ margin: 0 0 3px; font-size: 18px; font-weight: 700; color: #000; }}
+  h2 {{ margin: 16px 0 5px; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #000; }}
+  .meta {{ font-size: 11px; color: #222; }}
+  .reason {{ border: 1px solid #ccc; padding: 7px 10px; margin-bottom: 12px; font-size: 11px; color: #000; }}
+  .parties {{ display: flex; gap: 14px; margin-bottom: 16px; }}
+  .party {{ flex: 1; border: 1px solid #000; padding: 9px 12px; margin: 0; }}
+  .party h3 {{ margin: 0 0 5px; font-size: 10px; font-weight: 700; text-transform: uppercase; color: #000; }}
+  table {{ width: 100%; border-collapse: collapse; margin-bottom: 12px; border: 1px solid #000; }}
+  th, td {{ border-bottom: 1px solid #ccc; padding: 6px 8px; text-align: left; font-size: 11px; vertical-align: top; color: #000; }}
+  th {{ border-bottom: 1px solid #000; font-weight: 700; background: #f3f3f3; }}
+  tr:last-child td {{ border-bottom: none; }}
+  tr.sum td {{ border-top: 1px solid #000; font-weight: 700; background: #f8f8f8; }}
   .r {{ text-align: right; }}
-  .total {{ font-size: 15px; font-weight: 700; text-align: right; color: #000; border-top: 2px solid #000; padding-top: 6px; margin-top: 8px; }}
-  .foot {{ margin-top: 18px; font-size: 10px; color: #000; border-top: 1px solid #999; padding-top: 6px; }}
+  .total {{ font-size: 15px; font-weight: 700; text-align: right; color: #000; padding-top: 6px; margin-top: 6px; }}
+  .foot {{ margin-top: 22px; font-size: 9.5px; color: #444; }}
 </style>
 </head>
 <body>
@@ -333,7 +337,7 @@ def build_correction_html(
     </tbody>
   </table>
   <div class="total">{esc(total_lbl)}</div>
-  <div class="foot">Dokument utrwalony w bazie RTV POS ({esc(corr_no)}). Wersja niefiskalna, wzór do druku.</div>
+  <div class="foot">Dokument utrwalony w bazie AmperePOS ({esc(corr_no)}). Wersja niefiskalna, wzór do druku.</div>
 </body>
 </html>
 """
@@ -377,22 +381,24 @@ def build_correction_html(
 <style>
   @page {{ size: A4; margin: 12mm; }}
   * {{ box-sizing: border-box; border-radius: 0; }}
-  body {{ font-family: Arial, sans-serif; color: #000; background: #fff; margin: 0; padding: 0; font-size: 11px; line-height: 1.35; }}
-  .head {{ border-bottom: 2px solid #000; padding-bottom: 6px; margin-bottom: 10px; }}
-  h1 {{ margin: 0 0 2px; font-size: 18px; font-weight: 700; color: #000; }}
-  h2 {{ margin: 14px 0 4px; font-size: 11px; font-weight: 700; text-transform: uppercase; border-bottom: 1.5px solid #000; padding-bottom: 2px; color: #000; }}
-  .meta {{ font-size: 11px; color: #000; }}
-  .reason {{ border-bottom: 1px solid #000; padding: 6px 0; margin-bottom: 10px; font-size: 11px; color: #000; }}
-  .parties {{ display: flex; gap: 18px; margin-bottom: 12px; border-bottom: 1px solid #000; padding-bottom: 10px; }}
-  .party {{ flex: 1; padding: 0; margin: 0; }}
-  .party h3 {{ margin: 0 0 4px; font-size: 10px; font-weight: 700; text-transform: uppercase; border-bottom: 1px solid #000; padding-bottom: 2px; color: #000; }}
-  table {{ width: 100%; border-collapse: collapse; margin-bottom: 12px; }}
-  th, td {{ border-bottom: 1px solid #999; padding: 5px 6px; text-align: left; font-size: 11px; vertical-align: top; color: #000; }}
-  th {{ border-top: 1px solid #000; border-bottom: 1.5px solid #000; font-weight: 700; background: none; }}
-  tr.sum td {{ border-top: 1.5px solid #000; border-bottom: 1.5px solid #000; font-weight: 700; }}
+  body {{ font-family: Arial, sans-serif; color: #000; background: #fff; margin: 0; padding: 0; font-size: 11px; line-height: 1.4; }}
+  @media screen {{ body {{ padding: 12mm; max-width: 210mm; margin: 0 auto; }} }}
+  .head {{ padding-bottom: 4px; margin-bottom: 10px; }}
+  h1 {{ margin: 0 0 3px; font-size: 18px; font-weight: 700; color: #000; }}
+  h2 {{ margin: 16px 0 5px; font-size: 11px; font-weight: 700; text-transform: uppercase; color: #000; }}
+  .meta {{ font-size: 11px; color: #222; }}
+  .reason {{ border: 1px solid #ccc; padding: 7px 10px; margin-bottom: 12px; font-size: 11px; color: #000; }}
+  .parties {{ display: flex; gap: 14px; margin-bottom: 16px; }}
+  .party {{ flex: 1; border: 1px solid #000; padding: 9px 12px; margin: 0; }}
+  .party h3 {{ margin: 0 0 5px; font-size: 10px; font-weight: 700; text-transform: uppercase; color: #000; }}
+  table {{ width: 100%; border-collapse: collapse; margin-bottom: 12px; border: 1px solid #000; }}
+  th, td {{ border-bottom: 1px solid #ccc; padding: 6px 8px; text-align: left; font-size: 11px; vertical-align: top; color: #000; }}
+  th {{ border-bottom: 1px solid #000; font-weight: 700; background: #f3f3f3; }}
+  tr:last-child td {{ border-bottom: none; }}
+  tr.sum td {{ border-top: 1px solid #000; font-weight: 700; background: #f8f8f8; }}
   .r {{ text-align: right; }}
-  .total {{ font-size: 15px; font-weight: 700; text-align: right; color: #000; border-top: 2px solid #000; padding-top: 6px; margin-top: 8px; }}
-  .foot {{ margin-top: 18px; font-size: 10px; color: #000; border-top: 1px solid #999; padding-top: 6px; }}
+  .total {{ font-size: 15px; font-weight: 700; text-align: right; color: #000; padding-top: 6px; margin-top: 6px; }}
+  .foot {{ margin-top: 22px; font-size: 9.5px; color: #444; }}
 </style>
 </head>
 <body>
@@ -423,7 +429,7 @@ def build_correction_html(
     </tbody>
   </table>
   <div class="total">Do zwrotu: {fmt(sale['total'])}</div>
-  <div class="foot">Dokument wygenerowany przez RTV POS (niefiskalny, wzór do druku).</div>
+  <div class="foot">Dokument wygenerowany przez AmperePOS (niefiskalny, wzór do druku).</div>
 </body>
 </html>
 """

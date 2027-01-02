@@ -1,5 +1,9 @@
 """Warstwa danych (SQLite)."""
 from __future__ import annotations
+import csv
+import hashlib
+import hmac
+import secrets
 import sqlite3
 import sys
 from datetime import datetime
@@ -7,6 +11,33 @@ from pathlib import Path
 from .pricing import Cart, EARN_PER_PLN
 from .corrections import CorrectionLineInput, compute_correction
 from .config import app_install_dir, backups_dir, migrate_legacy_file, user_data_dir
+
+
+def hash_pin(pin: str) -> str:
+    """Haszuje PIN przy użyciu PBKDF2-HMAC-SHA256 z losową solą."""
+    raw = (pin or "").strip()
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", raw.encode("utf-8"), bytes.fromhex(salt), 120_000).hex()
+    return f"pbkdf2${salt}${dk}"
+
+
+def verify_pin(pin: str, stored: str) -> bool:
+    """Porównuje PIN z haszem PBKDF2 (lub starym tekstem jawnym dla kompatybilności wstecznej)."""
+    raw = (pin or "").strip()
+    st = (stored or "").strip()
+    if not raw or not st:
+        return False
+    if st.startswith("pbkdf2$"):
+        parts = st.split("$")
+        if len(parts) != 3:
+            return False
+        _, salt, expected = parts
+        try:
+            dk = hashlib.pbkdf2_hmac("sha256", raw.encode("utf-8"), bytes.fromhex(salt), 120_000).hex()
+        except ValueError:
+            return False
+        return hmac.compare_digest(dk, expected)
+    return hmac.compare_digest(raw, st)
 
 
 def default_db_path() -> Path:
@@ -171,6 +202,34 @@ CREATE TABLE IF NOT EXISTS parked_carts(
   items_count INTEGER DEFAULT 0,
   payload_json TEXT NOT NULL,
   created_by TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS stock_movements(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts TEXT NOT NULL,
+  product_id INTEGER NOT NULL,
+  product_name TEXT DEFAULT '',
+  delta INTEGER NOT NULL,
+  new_stock INTEGER NOT NULL,
+  reason TEXT DEFAULT '',
+  ref_type TEXT DEFAULT '',
+  ref_id INTEGER,
+  actor TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS pz_docs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  number TEXT UNIQUE NOT NULL,
+  ts TEXT NOT NULL,
+  supplier TEXT DEFAULT '',
+  invoice_ref TEXT DEFAULT '',
+  note TEXT DEFAULT '',
+  actor TEXT DEFAULT '',
+  total_cost INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS pz_items(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pz_id INTEGER NOT NULL,
+  product_id INTEGER NOT NULL,
+  product_name TEXT NOT NULL,
+  qty INTEGER NOT NULL,
+  unit_cost INTEGER DEFAULT 0,
+  line_cost INTEGER DEFAULT 0);
 """
 
 DEFAULT_SETTINGS = {
@@ -256,12 +315,20 @@ class DB:
             c_pin = self.get_setting("cashier_pin", "0000")
             self.c.execute(
                 "INSERT OR IGNORE INTO employees(name,login,pin,role,active,created_at) VALUES(?,?,?,?,1,?)",
-                ("Administrator", "ADMIN", a_pin, "menadzer", now_ts),
+                ("Administrator", "ADMIN", hash_pin(a_pin), "menadzer", now_ts),
             )
             self.c.execute(
                 "INSERT OR IGNORE INTO employees(name,login,pin,role,active,created_at) VALUES(?,?,?,?,1,?)",
-                ("Sprzedawca", "KASA1", c_pin, "sprzedawca", now_ts),
+                ("Sprzedawca", "KASA1", hash_pin(c_pin), "sprzedawca", now_ts),
             )
+        else:
+            # Automatyczna migracja istniejących jawnych PIN-ów do hasza PBKDF2
+            plain_emps = self.c.execute(
+                "SELECT id, pin FROM employees WHERE pin NOT LIKE 'pbkdf2$%'"
+            ).fetchall()
+            for pe in plain_emps:
+                if pe["pin"]:
+                    self.c.execute("UPDATE employees SET pin=? WHERE id=?", (hash_pin(pe["pin"]), pe["id"]))
         self._backfill_sale_numbers()
         self._backfill_order_items()
         self.c.commit()
@@ -438,9 +505,169 @@ class DB:
         self.c.execute("DELETE FROM products WHERE id=?", (pid,))
         self.c.commit()
 
-    def adjust_stock(self, pid: int, delta: int):
+    def adjust_stock(self, pid: int, delta: int, reason: str = "Korekta stanu", ref_type: str = "", ref_id: int | None = None, actor: str = ""):
         self.c.execute("UPDATE products SET stock=stock+? WHERE id=?", (delta, pid))
+        prow = self.c.execute("SELECT name, stock FROM products WHERE id=?", (pid,)).fetchone()
+        if prow and int(delta or 0) != 0:
+            self.c.execute(
+                "INSERT INTO stock_movements(ts, product_id, product_name, delta, new_stock, reason, ref_type, ref_id, actor)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    datetime.now().isoformat(timespec="seconds"),
+                    int(pid),
+                    str(prow["name"] or ""),
+                    int(delta),
+                    int(prow["stock"] or 0),
+                    (reason or "Korekta stanu").strip(),
+                    (ref_type or "").strip(),
+                    ref_id,
+                    (actor or "").strip(),
+                ),
+            )
         self.c.commit()
+
+    def stock_movements_list(self, product_id: int | None = None, limit: int = 200):
+        if product_id is not None:
+            return self.c.execute(
+                "SELECT * FROM stock_movements WHERE product_id=? ORDER BY id DESC LIMIT ?",
+                (int(product_id), int(limit)),
+            ).fetchall()
+        return self.c.execute(
+            "SELECT * FROM stock_movements ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+
+    def _next_pz_number(self, ts: str) -> str:
+        ym = ts[:7].replace("-", "/")
+        prefix = f"PZ/{ym}/"
+        row = self.c.execute(
+            "SELECT COUNT(*) FROM pz_docs WHERE number LIKE ?", (prefix + "%",)
+        ).fetchone()
+        seq = int(row[0] or 0) + 1
+        while self.c.execute("SELECT 1 FROM pz_docs WHERE number=?", (f"{prefix}{seq:04d}",)).fetchone():
+            seq += 1
+        return f"{prefix}{seq:04d}"
+
+    def create_pz(self, supplier: str, invoice_ref: str, items: list[dict], actor: str = "", note: str = "") -> int:
+        if not items:
+            raise ValueError("Dokument PZ musi mieć co najmniej jedną pozycję.")
+        ts = datetime.now().isoformat(timespec="seconds")
+        number = self._next_pz_number(ts)
+        total_cost = 0
+        norm_items = []
+        for it in items:
+            pid = int(it["product_id"])
+            qty = max(1, int(it["qty"]))
+            unit_cost = max(0, int(it.get("unit_cost", 0) or 0))
+            line_cost = qty * unit_cost
+            total_cost += line_cost
+            norm_items.append((pid, str(it["product_name"]), qty, unit_cost, line_cost))
+
+        cur = self.c.execute(
+            "INSERT INTO pz_docs(number, ts, supplier, invoice_ref, note, actor, total_cost) VALUES(?,?,?,?,?,?,?)",
+            (number, ts, (supplier or "").strip(), (invoice_ref or "").strip(), (note or "").strip(), (actor or "").strip(), total_cost),
+        )
+        pz_id = int(cur.lastrowid)
+        for pid, pname, qty, unit_cost, line_cost in norm_items:
+            self.c.execute(
+                "INSERT INTO pz_items(pz_id, product_id, product_name, qty, unit_cost, line_cost) VALUES(?,?,?,?,?,?)",
+                (pz_id, pid, pname, qty, unit_cost, line_cost),
+            )
+            self.c.execute("UPDATE products SET stock=stock+? WHERE id=?", (qty, pid))
+            new_stock = int(self.c.execute("SELECT stock FROM products WHERE id=?", (pid,)).fetchone()[0])
+            self.c.execute(
+                "INSERT INTO stock_movements(ts, product_id, product_name, delta, new_stock, reason, ref_type, ref_id, actor)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (ts, pid, pname, qty, new_stock, f"Przyjęcie {number}", "PZ", pz_id, (actor or "").strip()),
+            )
+        self.log_audit("PZ", f"{number}: dostawca={supplier or '-'}, poz.={len(norm_items)}, suma={total_cost} gr", actor=actor)
+        self.c.commit()
+        return pz_id
+
+    def pz_list(self, limit: int = 100):
+        return self.c.execute("SELECT * FROM pz_docs ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+
+    def get_pz(self, pz_id: int):
+        return self.c.execute("SELECT * FROM pz_docs WHERE id=?", (int(pz_id),)).fetchone()
+
+    def pz_items(self, pz_id: int):
+        return self.c.execute("SELECT * FROM pz_items WHERE pz_id=? ORDER BY id", (int(pz_id),)).fetchall()
+
+    def import_products_csv(self, csv_path: str | Path, actor: str = "") -> tuple[int, int, int]:
+        """Importuje lub aktualizuje produkty z CSV (rozdzielacz ';' lub ','). Zwraca (dodane, zaktualizowane, pominięte)."""
+        p = Path(csv_path)
+        text = p.read_text(encoding="utf-8-sig")
+        sample = text[:2048]
+        delim = ";" if sample.count(";") >= sample.count(",") else ","
+        reader = csv.DictReader(text.splitlines(), delimiter=delim)
+        if not reader.fieldnames:
+            raise ValueError("Plik CSV nie zawiera nagłówków.")
+
+        def _pick(row_l: dict, *keys: str) -> str:
+            for k in keys:
+                if k in row_l and row_l[k] is not None:
+                    return str(row_l[k]).strip()
+            return ""
+
+        added = updated = skipped = 0
+        for raw in reader:
+            row_l = {(k or "").strip().lower(): v for k, v in raw.items()}
+            name = _pick(row_l, "name", "nazwa", "produkt")
+            price_s = _pick(row_l, "price", "cena", "cena_brutto", "cena brutto").replace(" ", "").replace("zł", "").replace(",", ".")
+            if not name or not price_s:
+                skipped += 1
+                continue
+            try:
+                price_gr = int(round(float(price_s) * 100))
+            except ValueError:
+                skipped += 1
+                continue
+            cat = _pick(row_l, "category", "kategoria")
+            ean = _pick(row_l, "ean", "kod", "barcode")
+            sku = _pick(row_l, "sku")
+            try:
+                vat = int(_pick(row_l, "vat", "stawka_vat") or "23")
+            except ValueError:
+                vat = 23
+            try:
+                stock = int(_pick(row_l, "stock", "stan", "ilosc", "ilość") or "0")
+            except ValueError:
+                stock = 0
+            try:
+                min_s = int(_pick(row_l, "min_stock", "min", "stan_min") or "2")
+            except ValueError:
+                min_s = 2
+            try:
+                war = int(_pick(row_l, "warranty_months", "gwarancja", "gwar") or "24")
+            except ValueError:
+                war = 24
+            sn_raw = _pick(row_l, "track_serial", "sn", "s/n").lower()
+            track_sn = 1 if sn_raw in ("1", "tak", "true", "yes", "y", "t") else 0
+
+            existing = self.c.execute("SELECT id, stock FROM products WHERE ean=?", (ean,)).fetchone() if ean else None
+            if existing:
+                old_stock = int(existing["stock"] or 0)
+                self.update_product(existing["id"], name, cat, ean, price_gr, vat, stock, war, sku, min_s, track_serial=track_sn)
+                if stock != old_stock:
+                    self.c.execute(
+                        "INSERT INTO stock_movements(ts, product_id, product_name, delta, new_stock, reason, ref_type, actor)"
+                        " VALUES(?,?,?,?,?,?,?,?)",
+                        (datetime.now().isoformat(timespec="seconds"), existing["id"], name, stock - old_stock, stock, "Import CSV", "CSV", actor),
+                    )
+                updated += 1
+            else:
+                self.add_product(name, cat, ean, price_gr, vat, stock, war, sku, min_s, track_serial=track_sn)
+                new_id = self.c.execute("SELECT last_insert_rowid()").fetchone()[0]
+                if stock != 0:
+                    self.c.execute(
+                        "INSERT INTO stock_movements(ts, product_id, product_name, delta, new_stock, reason, ref_type, actor)"
+                        " VALUES(?,?,?,?,?,?,?,?)",
+                        (datetime.now().isoformat(timespec="seconds"), new_id, name, stock, stock, "Import CSV", "CSV", actor),
+                    )
+                added += 1
+        self.log_audit("IMPORT_CSV", f"dodane={added}, zaktualizowane={updated}, pominięte={skipped}", actor=actor)
+        self.c.commit()
+        return added, updated, skipped
 
     # --- klienci
     def add_customer(self, card, name, phone="", nip="", address="", customer_type=""):
@@ -1153,7 +1380,7 @@ class DB:
             raise ValueError(f"Login „{lg}” jest już zajęty.")
         cur = self.c.execute(
             "INSERT INTO employees(name,login,pin,role,active,created_at) VALUES(?,?,?,?,1,?)",
-            (nm, lg, pn, rl, datetime.now().isoformat(timespec="seconds")),
+            (nm, lg, hash_pin(pn), rl, datetime.now().isoformat(timespec="seconds")),
         )
         self.c.commit()
         return cur.lastrowid
@@ -1179,7 +1406,7 @@ class DB:
                 raise ValueError("PIN musi składać się z 4-8 cyfr.")
             self.c.execute(
                 "UPDATE employees SET name=?, login=?, role=?, pin=?, active=? WHERE id=?",
-                (nm, lg, rl, pn, 1 if active else 0, emp_id),
+                (nm, lg, rl, hash_pin(pn), 1 if active else 0, emp_id),
             )
         else:
             self.c.execute(
@@ -1207,21 +1434,30 @@ class DB:
         pn = (pin or "").strip()
         if not lg or not pn:
             return None
-        return self.c.execute(
-            "SELECT id, name, login, role, active, theme FROM employees WHERE UPPER(login)=? AND pin=? AND active=1",
-            (lg, pn),
+        row = self.c.execute(
+            "SELECT id, name, login, pin, role, active, theme FROM employees WHERE UPPER(login)=? AND active=1",
+            (lg,),
         ).fetchone()
+        if row and verify_pin(pn, row["pin"]):
+            return self.c.execute(
+                "SELECT id, name, login, role, active, theme FROM employees WHERE id=?",
+                (row["id"],),
+            ).fetchone()
+        return None
 
     def auth_by_pin(self, pin: str):
         pn = (pin or "").strip()
         if not pn:
             return None
-        row = self.c.execute(
-            "SELECT id, name, login, role, active, theme FROM employees WHERE pin=? AND active=1 ORDER BY CASE WHEN role='menadzer' THEN 0 ELSE 1 END LIMIT 1",
-            (pn,),
-        ).fetchone()
-        if row:
-            return row
+        rows = self.c.execute(
+            "SELECT id, name, login, pin, role, active, theme FROM employees WHERE active=1 ORDER BY CASE WHEN role='menadzer' THEN 0 ELSE 1 END"
+        ).fetchall()
+        for row in rows:
+            if verify_pin(pn, row["pin"]):
+                return self.c.execute(
+                    "SELECT id, name, login, role, active, theme FROM employees WHERE id=?",
+                    (row["id"],),
+                ).fetchone()
         return None
 
     # --- dziennik zdarzeń (audyt)

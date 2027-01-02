@@ -9,14 +9,16 @@ _CSS = """
 @page { size: A4; margin: 12mm; }
 * { box-sizing: border-box; }
 body { font-family: Arial, sans-serif; color: #000; background: #fff; font-size: 10pt; margin: 0; padding: 0; }
-h1 { font-size: 16pt; margin: 0 0 4px; border-bottom: 2px solid #000; padding-bottom: 6px; }
-h2 { font-size: 11pt; margin: 16px 0 6px; border-bottom: 1px solid #000; padding-bottom: 3px; text-transform: uppercase; }
-.meta { font-size: 9.5pt; margin: 8px 0 12px; line-height: 1.45; }
-table { width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 9.5pt; }
-th, td { border-bottom: 1px solid #999; padding: 5px 6px; text-align: left; }
-th { border-top: 1px solid #000; border-bottom: 1.5px solid #000; font-weight: 700; }
+@media screen { body { padding: 12mm; max-width: 210mm; margin: 0 auto; } }
+h1 { font-size: 16pt; margin: 0 0 6px; }
+h2 { font-size: 10.5pt; margin: 16px 0 5px; text-transform: uppercase; }
+.meta { font-size: 9.5pt; margin: 4px 0 12px; line-height: 1.45; color: #222; }
+table { width: 100%; border-collapse: collapse; margin-top: 4px; font-size: 9.5pt; border: 1px solid #000; }
+th, td { border-bottom: 1px solid #ccc; padding: 5px 7px; text-align: left; }
+th { border-bottom: 1px solid #000; font-weight: 700; background: #f3f3f3; }
+tr:last-child td { border-bottom: none; }
 .r { text-align: right; }
-.total-row td { border-top: 1.5px solid #000; border-bottom: 2px solid #000; font-weight: 700; font-size: 10.5pt; }
+.total-row td { border-top: 1px solid #000; font-weight: 700; font-size: 10pt; background: #f8f8f8; }
 .signs { display: flex; justify-content: space-between; margin-top: 40px; }
 .sign { width: 42%; border-top: 1px solid #000; padding-top: 4px; font-size: 8.5pt; text-align: center; }
 """
